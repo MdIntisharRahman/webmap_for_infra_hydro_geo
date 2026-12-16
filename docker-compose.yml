@@ -25,12 +25,18 @@ services:
       POSTGRES_PORT: 5432
       WEBMASTER_USERNAME: ${WEBMASTER_USERNAME}
       WEBMASTER_PASSWORD: ${WEBMASTER_PASSWORD}
-      BDD1_USERNAME: ${BDD1_USERNAME:-bdd_1}
-      BDD1_PASSWORD: ${BDD1_PASSWORD:-bdd1_rhd_bridge_2026}
-      BDD2_USERNAME: ${BDD2_USERNAME:-bdd_2}
-      BDD2_PASSWORD: ${BDD2_PASSWORD:-bdd2_rhd_bridge_2026}
-      BDD3_USERNAME: ${BDD3_USERNAME:-bdd_3}
-      BDD3_PASSWORD: ${BDD3_PASSWORD:-bdd3_rhd_bridge_2026}
+      EE_BDD1_USERNAME: ${EE_BDD1_USERNAME:-ee_bdd1}
+      EE_BDD1_PASSWORD: ${EE_BDD1_PASSWORD:-ee_bdd1_rhd_bridge_2026}
+      SDE_BDD1_USERNAME: ${SDE_BDD1_USERNAME:-sde_bdd1}
+      SDE_BDD1_PASSWORD: ${SDE_BDD1_PASSWORD:-sde_bdd1_rhd_bridge_2026}
+      EE_BDD2_USERNAME: ${EE_BDD2_USERNAME:-ee_bdd2}
+      EE_BDD2_PASSWORD: ${EE_BDD2_PASSWORD:-bdd2_rhd_bridge_2026}
+      SDE_BDD2_USERNAME: ${SDE_BDD2_USERNAME:-sde_bdd2}
+      SDE_BDD2_PASSWORD: ${SDE_BDD2_PASSWORD:-sde_bdd2_rhd_bridge_2026}
+      EE_BDD3_USERNAME: ${EE_BDD3_USERNAME:-ee_bdd3}
+      EE_BDD3_PASSWORD: ${EE_BDD3_PASSWORD:-bdd3_rhd_bridge_2026}
+      SDE_BDD3_USERNAME: ${SDE_BDD3_USERNAME:-sde_bdd3}
+      SDE_BDD3_PASSWORD: ${SDE_BDD3_PASSWORD:-sde_bdd3_rhd_bridge_2026}
       DESC_BASE_URL: ${DESC_BASE_URL:-${ADDS_BASE_URL:-https://acqform.rhdbridge.com}}
       ADDS_BASE_URL: ${DESC_BASE_URL:-${ADDS_BASE_URL:-https://acqform.rhdbridge.com}}
     volumes:

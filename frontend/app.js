@@ -627,8 +627,12 @@ window.openImodal = function (targetID, val, options={isAwaitingBorelog:false, i
             const iframe = modal.querySelector('iframe');
             if (iframe) {
                 let finalUrl = val;
-                if (val && typeof val === 'string' && val.startsWith("/api/exchange")) {
-                    finalUrl = "https://acqform.rhdbridge.com" + val;
+                if (val && typeof val === 'string') {
+                    if (val.startsWith("/api/demands/preview")) {
+                        finalUrl = `${STATIC_BASE_URL}${val}`;
+                    } else if (val.startsWith("/api/exchange")) {
+                        finalUrl = (isLocalEnvironment ? `http://${window.location.hostname || "localhost"}:8787` : "https://acqform.rhdbridge.com") + val;
+                    }
                 }
                 iframe.src = finalUrl;
             }
@@ -656,8 +660,8 @@ const renderTooltipProps = (props, displayKeys, layerInfo) => {
             const trimmed = value.trim();
             if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
                 const linkText = (keyLabel && keyLabel.toLowerCase().includes("see more"))
-                    ? "Open Link ➔"
-                    : "See More ➔";
+                    ? "Open Link"
+                    : "See More";
                 return `<a href="${trimmed}" target="_blank" rel="noopener noreferrer" class="detail-link" title="${trimmed}">${linkText}</a>`;
             }
             const isBorelogLayer = layerInfo && (
@@ -781,6 +785,8 @@ const renderTooltipProps = (props, displayKeys, layerInfo) => {
                             // Location not explicitly specified
                             if (typeof val === 'string' && (val.startsWith("http://") || val.startsWith("https://"))) {
                                 fileUrl = val;
+                            } else if (typeof val === 'string' && val.startsWith("/api/")) {
+                                fileUrl = `${STATIC_BASE_URL}${val}`;
                             } else {
                                 const basePath = STATIC_BASE_URL;
                                 fileUrl = `${basePath}/maps/${val}`;
@@ -840,7 +846,13 @@ const renderTooltipProps = (props, displayKeys, layerInfo) => {
             row.className = "detail-row";
             row.innerHTML = `<span class="detail-key">${label}</span><span class="detail-val">${formattedVal}</span>`;
 
-            if (count < 3) tooltipDetails.appendChild(row);
+            const isDemandFeature = Boolean(
+                (layerInfo && (layerInfo.tab === "Demands" || layerInfo.datatype === "Demands")) ||
+                props.acquisition_type
+            );
+            const visibleThreshold = isDemandFeature ? 6 : 3;
+
+            if (count < visibleThreshold) tooltipDetails.appendChild(row);
             else otherPropsContainer.appendChild(row);
             count++;
         }
@@ -890,7 +902,13 @@ const renderTooltipProps = (props, displayKeys, layerInfo) => {
             row.className = "detail-row";
             row.innerHTML = `<span class="detail-key">${label}</span><span class="detail-val">${formattedVal}</span>`;
 
-            if (count < 3) tooltipDetails.appendChild(row);
+            const isDemandFeature = Boolean(
+                (layerInfo && (layerInfo.tab === "Demands" || layerInfo.datatype === "Demands")) ||
+                props.acquisition_type
+            );
+            const visibleThreshold = isDemandFeature ? 6 : 3;
+
+            if (count < visibleThreshold) tooltipDetails.appendChild(row);
             else otherPropsContainer.appendChild(row);
             count++;
         }
@@ -1490,18 +1508,6 @@ async function fetchAndRenderLayers() {
                             console.warn(`Direct API fetch failed for layer ${layerInfo.table}:`, fetchErr);
                         }
 
-                        // Resilient Fallback: If API returned no features or errored, fetch GeoJSON from /maps/ directly
-                        if ((!data || !data.features || data.features.length === 0 || data.detail) && layerInfo.filename && layerInfo.filename.toLowerCase().endsWith('.geojson')) {
-                            try {
-                                const fallbackRes = await fetch(`${STATIC_BASE_URL}/maps/${layerInfo.filename}`);
-                                if (fallbackRes.ok) {
-                                    data = await fallbackRes.json();
-                                }
-                            } catch (fbErr) {
-                                console.warn(`Fallback fetch failed for ${layerInfo.filename}:`, fbErr);
-                            }
-                        }
-
                         if (!data) data = { type: "FeatureCollection", features: [] };
 
                         let performClassification = true;
@@ -1772,7 +1778,14 @@ async function fetchAndRenderLayers() {
                                     const tooltip = document.getElementById("tooltip");
                                     if (tooltipName) tooltipName.textContent = headerValue;
                                     if (tooltipLayer) tooltipLayer.textContent = layerInfo.name;
-                                    if (tooltipRef) tooltipRef.style.display = "none";
+                                    if (tooltipRef) {
+                                        if ((layerInfo.tab === "Demands" || props.acquisition_type) && props.code) {
+                                            tooltipRef.textContent = props.code;
+                                            tooltipRef.style.display = "inline-flex";
+                                        } else {
+                                            tooltipRef.style.display = "none";
+                                        }
+                                    }
                                     renderTooltipProps(props, displayKeys, layerInfo);
                                     if (tooltip) {
                                         tooltip.classList.remove("hidden");
@@ -1979,6 +1992,11 @@ async function fetchAndRenderLayers() {
                 }
             });
         }
+
+        // Resolve deep-linked structure/coordinates from URL query (?code=...&lat=...&lng=...)
+        if (typeof window.focusDeepLinkedDemandPoint === 'function') {
+            window.focusDeepLinkedDemandPoint();
+        }
     } catch (error) {
         console.error("Error fetching layers data:", error);
         if (typeof tabContentAreaEl !== 'undefined' && tabContentAreaEl) {
@@ -2007,11 +2025,22 @@ window.updateWebmasterHeaderStatus = async function() {
             const data = await res.json();
             const role = data.role || "WEBMASTER";
             const bdd = data.bdd_division;
-            const label = role === "WEBMASTER" ? "Webmaster" : `BDD-${bdd}`;
+            let label = "Webmaster";
+            if (role === "WEBMASTER") {
+                label = data.desc_role === "SUPREME" ? "Supreme" : (data.desc_role && data.desc_role !== "WEBMASTER" ? data.desc_role.replace("_", " ") : "Webmaster");
+            } else if (role === "FIELD_DIVISION") {
+                label = data.field_division_name ? `${data.field_division_name} Div` : `Field (BDD-${bdd})`;
+            } else if (role === "FIELD_CIRCLE") {
+                label = data.field_circle_name ? `${data.field_circle_name} Circle` : `Circle (BDD-${bdd})`;
+            } else if (role === "FIELD_ZONE") {
+                label = data.field_zone_name ? `${data.field_zone_name}` : `Zone (BDD-${bdd})`;
+            } else {
+                label = `BDD-${bdd}`;
+            }
             const pillClass = role === "WEBMASTER" ? "auth-pill-webmaster" : "auth-pill-bdd";
+            const titleAttr = data.designation ? `title="${data.full_name || data.username} — ${data.designation}"` : "";
             container.innerHTML = `
-                <span class="auth-pill ${pillClass}">
-                    <!-- <span style="width: 7px; height: 7px; border-radius: 50%; background: #070ad0;"></span> -->
+                <span class="auth-pill ${pillClass}" ${titleAttr}>
                     ${label}
                 </span>
                 <button onclick="handleWebmasterLogout()" class="auth-logout-btn" title="Log out of authenticated session">Logout</button>
@@ -2031,20 +2060,115 @@ window.handleWebmasterLogout = function() {
     window.adminCredentials = null;
     
     // Remove any active demand layers from the map
-    if (window.loadedLayers) {
-        Object.keys(window.loadedLayers).forEach(name => {
+    if (typeof loadedLayers === 'object' && loadedLayers) {
+        Object.keys(loadedLayers).forEach(name => {
             if (name.includes("Design Division")) {
-                const lyr = window.loadedLayers[name];
+                const lyr = loadedLayers[name];
                 if (lyr && map.hasLayer(lyr)) {
                     map.removeLayer(lyr);
                 }
-                delete window.loadedLayers[name];
+                delete loadedLayers[name];
             }
         });
     }
 
     fetchAndRenderLayers();
     updateWebmasterHeaderStatus();
+};
+
+window._deepLinkHandledCode = null;
+window.focusDeepLinkedDemandPoint = async function() {
+    const params = new URLSearchParams(window.location.search || "");
+    const rawCode = (params.get("code") || "").trim();
+    const rawLat = parseFloat(params.get("lat"));
+    const rawLng = parseFloat(params.get("lng"));
+
+    // Fly to explicit coordinates immediately if present on first visit
+    if (!window._initialUrlCoordsApplied && !isNaN(rawLat) && !isNaN(rawLng)) {
+        window._initialUrlCoordsApplied = true;
+        map.flyTo([rawLat, rawLng], 14, { duration: 1.1 });
+    }
+
+    if (!rawCode) return;
+    const authHash = window.adminCredentials || sessionStorage.getItem('adminCredentials');
+    if (!authHash) {
+        // Prompt RHD DESC / Webmaster sign-in once so protected Demands layer can load the initialized point
+        if (!window._promptedLoginForCode) {
+            window._promptedLoginForCode = true;
+            if (typeof window.openApprovalLogin === "function") {
+                window.openApprovalLogin();
+            }
+        }
+        return;
+    }
+
+    if (window._deepLinkHandledCode === rawCode) return;
+
+    try {
+        const res = await fetch(`${API_BASE_URL}/demands/lookup/${encodeURIComponent(rawCode)}`, {
+            headers: { 'Authorization': 'Basic ' + authHash }
+        });
+        if (!res.ok) return;
+        const info = await res.json();
+        window._deepLinkHandledCode = rawCode;
+
+        // Switch sidebar tab to Demands if present
+        const demandsTabBtn = Array.from(document.querySelectorAll("#dynamic-tabs-container .tab"))
+            .find(t => t.textContent.trim() === "Demands");
+        if (demandsTabBtn && !demandsTabBtn.classList.contains("active")) {
+            demandsTabBtn.click();
+        }
+
+        // Ensure target demand layer is checked & loaded
+        const layerItem = document.querySelector(`.layer-item[data-table="${info.layer_table}"]`);
+        if (layerItem) {
+            const cb = layerItem.querySelector(".layer-load-cb");
+            if (cb && !cb.checked) {
+                cb.click();
+            } else if (!layerItem.classList.contains("active")) {
+                layerItem.click();
+            }
+        }
+
+        // Poll briefly for the GeoJSON layer to finish loading, then fly to & lock tooltip on the initialized point
+        let attempts = 0;
+        const locateMarker = () => {
+            attempts++;
+            const cfg = (window.allLayerConfigs || []).find(l => l.table === info.layer_table);
+            const geoLayer = cfg ? loadedLayers[cfg.name] : null;
+            if (geoLayer && typeof geoLayer.getLayers === 'function') {
+                const subLayers = geoLayer.allFeatureLayers || geoLayer.getLayers();
+                const match = subLayers.find(l => {
+                    const p = l.feature && l.feature.properties;
+                    return p && String(p.code || "").toUpperCase() === String(info.code || "").toUpperCase();
+                });
+                if (match) {
+                    const ll = match.getLatLng ? match.getLatLng() : L.latLng(info.lat, info.lng);
+                    map.flyTo(ll, 14, { duration: 1.0 });
+                    setTimeout(() => {
+                        const mapRect = document.getElementById("map").getBoundingClientRect();
+                        const pt = map.latLngToContainerPoint(ll);
+                        match.fire("click", {
+                            latlng: ll,
+                            originalEvent: {
+                                pageX: mapRect.left + pt.x,
+                                pageY: mapRect.top + pt.y
+                            }
+                        });
+                    }, 1050);
+                    return;
+                }
+            }
+            if (attempts < 20) {
+                setTimeout(locateMarker, 200);
+            } else if (info.lat && info.lng) {
+                map.flyTo([info.lat, info.lng], 14, { duration: 1.0 });
+            }
+        };
+        setTimeout(locateMarker, 250);
+    } catch (err) {
+        console.warn("Deep-linked demand point lookup notice:", err);
+    }
 };
 
 window.setupSneakyLogoLogin = function() {
@@ -2503,11 +2627,11 @@ window.openApprovalLogin = async () => {
     rootNode.innerHTML = `
         <div style="max-width: 380px; margin: 60px auto; font-family: 'Outfit', sans-serif; background: #ffffff; padding: 40px; border-radius: 16px; box-shadow: 0 8px 24px rgba(0,0,0,0.05); border: 1px solid #eaeaea; text-align: center;">
             <img src="resources/images/RHD_Logo.png" alt="RHD Logo" style="width: 52px; height: 52px; object-fit: contain; margin: 0 auto 14px auto; display: block;" />
-            <h2 style="margin: 0; color: #111; font-size: 26px; font-weight: 700; letter-spacing: -0.3px;">Design & Webmaster Login</h2>
-            <p style="margin: 6px 0 25px 0; color: #555; font-size: 13.5px; font-family: 'SmartGothic', sans-serif;">Access Demands tab and Bridge Engineering systems</p>
+            <h2 style="margin: 0; color: #111; font-size: 24px; font-weight: 700; letter-spacing: -0.3px;">RHD DESC &amp; Webmaster Login</h2>
+            <p style="margin: 6px 0 25px 0; color: #555; font-size: 13px; font-family: 'SmartGothic', sans-serif;">Sign in with your RHD DESC officer account (Field Division, BDD-1/2/3, or Webmaster) to view Demands points</p>
             
             <div style="margin-bottom: 16px; text-align: left;">
-                <input type="text" id="admin-user" placeholder="Username (e.g. webmaster, bdd_1, bdd_2, bdd_3)" style="width: 100%; box-sizing: border-box; padding: 14px; border: 1px solid #e2e8f0; border-radius: 12px; font-size: 14px; font-family: 'SmartGothic', sans-serif; outline: none; transition: border 0.2s;" onfocus="this.style.borderColor='#112047'" onblur="this.style.borderColor='#e2e8f0'">
+                <input type="text" id="admin-user" placeholder="Username (e.g. ee_bdd1, sde_bdd1, sde1_dhaka, webmaster)" style="width: 100%; box-sizing: border-box; padding: 14px; border: 1px solid #e2e8f0; border-radius: 12px; font-size: 14px; font-family: 'SmartGothic', sans-serif; outline: none; transition: border 0.2s;" onfocus="this.style.borderColor='#112047'" onblur="this.style.borderColor='#e2e8f0'">
             </div>
             <div style="margin-bottom: 24px; text-align: left;">
                 <input type="password" id="admin-pass" placeholder="Password" style="width: 100%; box-sizing: border-box; padding: 14px; border: 1px solid #e2e8f0; border-radius: 12px; font-size: 14px; font-family: 'SmartGothic', sans-serif; outline: none; transition: border 0.2s;" onfocus="this.style.borderColor='#112047'" onblur="this.style.borderColor='#e2e8f0'">
@@ -2543,9 +2667,11 @@ window.openApprovalLogin = async () => {
                 const authData = await res.json();
                 window.adminCredentials = hash;
                 sessionStorage.setItem('adminCredentials', hash);
+                window._deepLinkHandledCode = null;
                 fetchAndRenderLayers();
                 updateWebmasterHeaderStatus();
-                if (authData.role === "WEBMASTER") {
+                const hasDeepLinkCode = new URLSearchParams(window.location.search || "").has("code");
+                if (authData.role === "WEBMASTER" && !hasDeepLinkCode && !authData.desc_role) {
                     renderAdminDashboard();
                 } else {
                     document.getElementById('borelog-modal').classList.add('hidden');

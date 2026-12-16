@@ -10,11 +10,12 @@ import re
 import base64
 import urllib.request
 from contextlib import asynccontextmanager
-from typing import AsyncGenerator, Optional, Dict, Any, List
+from typing import AsyncGenerator, Optional, Dict, Any, List, Tuple
 import rasterio
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Header
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -113,30 +114,131 @@ def slugify(text_val: str) -> str:
 
 
 # RHD DESC (Data Exchange System for Coordination) Server Interoperability
-DESC_BASE_URL = os.getenv("DESC_BASE_URL", os.getenv("ADDS_BASE_URL", "https://acqform.rhdbridge.com")).rstrip("/")
+def get_desc_candidate_urls() -> List[str]:
+    """Ordered candidate base URLs for RHD DESC backend (explicit env, local dev, Docker mesh, production)."""
+    candidates = []
+    explicit = os.getenv("DESC_BASE_URL") or os.getenv("ADDS_BASE_URL")
+    if explicit:
+        candidates.append(explicit.strip().rstrip("/"))
+    # Local development & Docker internal bridge fallbacks
+    for fallback in (
+        "http://127.0.0.1:8787",
+        "http://rhd-acqform:8787",
+        "https://acqform.rhdbridge.com",
+    ):
+        if fallback not in candidates:
+            candidates.append(fallback)
+    return candidates
+
+DESC_BASE_URL = get_desc_candidate_urls()[0]
 ADDS_BASE_URL = DESC_BASE_URL
 
+def fetch_from_desc(path: str, method: str = "GET", json_body: Optional[Dict[str, Any]] = None, timeout: int = 8) -> Tuple[int, bytes, str]:
+    """Resilient HTTP client targeting RHD DESC across candidate local/Docker/production endpoints."""
+    last_err = None
+    data_bytes = json.dumps(json_body).encode("utf-8") if json_body is not None else None
+    for base in get_desc_candidate_urls():
+        url = f"{base}{path}"
+        headers = {"User-Agent": "RHD-Webmap-Portal"}
+        if data_bytes is not None:
+            headers["Content-Type"] = "application/json"
+        try:
+            req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return (resp.status, resp.read(), base)
+        except urllib.error.HTTPError as he:
+            # Definitive HTTP status from an active DESC server (e.g. 401 or 404) - do not try unrelated hosts
+            return (he.code, he.read(), base)
+        except Exception as e:
+            last_err = e
+            continue
+    raise RuntimeError(f"Could not reach RHD DESC server ({path}): {last_err}")
+
 def load_auth_accounts() -> Dict[str, Dict[str, Any]]:
-    """Loads authenticated accounts for Webmaster and Bridge Design Divisions 1, 2, and 3."""
+    """Loads authenticated accounts for Webmaster and Bridge Design Divisions 1, 2, and 3 (unified with RHD DESC)."""
     accounts = {
-        "webmaster": {"password": "webmaster_password_now", "role": "WEBMASTER", "bdd_division": None},
-        "bdd_1": {"password": "bdd1_rhd_bridge_2026", "role": "BDD_1", "bdd_division": 1},
-        "bdd_2": {"password": "bdd2_rhd_bridge_2026", "role": "BDD_2", "bdd_division": 2},
-        "bdd_3": {"password": "bdd3_rhd_bridge_2026", "role": "BDD_3", "bdd_division": 3},
+        "webmaster": {
+            "password": "webmaster_password_now",
+            "role": "WEBMASTER",
+            "bdd_division": None,
+            "full_name": "RHD Central Webmaster",
+            "designation": "Webmaster",
+        },
+        "ee_bdd1": {
+            "password": "ee_bdd1_rhd_bridge_2026",
+            "role": "BDD_1",
+            "desc_role": "BDD_EE",
+            "bdd_division": 1,
+            "full_name": "Executive Engineer, Bridge Design Division-1",
+            "designation": "Executive Engineer, Bridge Design Division-1",
+        },
+        "sde_bdd1": {
+            "password": "sde_bdd1_rhd_bridge_2026",
+            "role": "BDD_1",
+            "desc_role": "BDD_SDE",
+            "bdd_division": 1,
+            "full_name": "Sub-Divisional Engineer, Bridge Design Division-1",
+            "designation": "Sub-Divisional Engineer, Bridge Design Division-1",
+        },
+        "ee_bdd2": {
+            "password": "bdd2_rhd_bridge_2026",
+            "role": "BDD_2",
+            "desc_role": "BDD_EE",
+            "bdd_division": 2,
+            "full_name": "Executive Engineer, Bridge Design Division-2",
+            "designation": "Executive Engineer, Bridge Design Division-2",
+        },
+        "sde_bdd2": {
+            "password": "sde_bdd2_rhd_bridge_2026",
+            "role": "BDD_2",
+            "desc_role": "BDD_SDE",
+            "bdd_division": 2,
+            "full_name": "Sub-Divisional Engineer, Bridge Design Division-2",
+            "designation": "Sub-Divisional Engineer, Bridge Design Division-2",
+        },
+        "ee_bdd3": {
+            "password": "bdd3_rhd_bridge_2026",
+            "role": "BDD_3",
+            "desc_role": "BDD_EE",
+            "bdd_division": 3,
+            "full_name": "Executive Engineer, Bridge Design Division-3",
+            "designation": "Executive Engineer, Bridge Design Division-3",
+        },
+        "sde_bdd3": {
+            "password": "sde_bdd3_rhd_bridge_2026",
+            "role": "BDD_3",
+            "desc_role": "BDD_SDE",
+            "bdd_division": 3,
+            "full_name": "Sub-Divisional Engineer, Bridge Design Division-3",
+            "designation": "Sub-Divisional Engineer, Bridge Design Division-3",
+        },
     }
-    
+
+    env_bdd_specs = [
+        ("EE_BDD1_USERNAME", "EE_BDD1_PASSWORD", "BDD_1", "BDD_EE", 1, "Executive Engineer, Bridge Design Division-1"),
+        ("SDE_BDD1_USERNAME", "SDE_BDD1_PASSWORD", "BDD_1", "BDD_SDE", 1, "Sub-Divisional Engineer, Bridge Design Division-1"),
+        ("EE_BDD2_USERNAME", "EE_BDD2_PASSWORD", "BDD_2", "BDD_EE", 2, "Executive Engineer, Bridge Design Division-2"),
+        ("SDE_BDD2_USERNAME", "SDE_BDD2_PASSWORD", "BDD_2", "BDD_SDE", 2, "Sub-Divisional Engineer, Bridge Design Division-2"),
+        ("EE_BDD3_USERNAME", "EE_BDD3_PASSWORD", "BDD_3", "BDD_EE", 3, "Executive Engineer, Bridge Design Division-3"),
+        ("SDE_BDD3_USERNAME", "SDE_BDD3_PASSWORD", "BDD_3", "BDD_SDE", 3, "Sub-Divisional Engineer, Bridge Design Division-3"),
+    ]
+
     # Read from os.environ
     if os.getenv("WEBMASTER_USERNAME"):
         u = os.getenv("WEBMASTER_USERNAME")
         p = os.getenv("WEBMASTER_PASSWORD", "")
-        accounts[u] = {"password": p, "role": "WEBMASTER", "bdd_division": None}
-    if os.getenv("BDD1_USERNAME"):
-        accounts[os.getenv("BDD1_USERNAME")] = {"password": os.getenv("BDD1_PASSWORD", ""), "role": "BDD_1", "bdd_division": 1}
-    if os.getenv("BDD2_USERNAME"):
-        accounts[os.getenv("BDD2_USERNAME")] = {"password": os.getenv("BDD2_PASSWORD", ""), "role": "BDD_2", "bdd_division": 2}
-    if os.getenv("BDD3_USERNAME"):
-        accounts[os.getenv("BDD3_USERNAME")] = {"password": os.getenv("BDD3_PASSWORD", ""), "role": "BDD_3", "bdd_division": 3}
-        
+        accounts[u] = {"password": p, "role": "WEBMASTER", "bdd_division": None, "full_name": "RHD Central Webmaster", "designation": "Webmaster"}
+    for u_key, p_key, role_name, desc_role, bdd_num, desig in env_bdd_specs:
+        if os.getenv(u_key):
+            accounts[os.getenv(u_key)] = {
+                "password": os.getenv(p_key, ""),
+                "role": role_name,
+                "desc_role": desc_role,
+                "bdd_division": bdd_num,
+                "full_name": desig,
+                "designation": desig,
+            }
+
     # Read from .env file directly for resilience
     env_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".env"))
     if os.path.exists(env_path):
@@ -145,38 +247,72 @@ def load_auth_accounts() -> Dict[str, Dict[str, Any]]:
                 kv = {}
                 for line in ef:
                     line = line.strip()
-                    if not line or line.startswith("#"): continue
+                    if not line or line.startswith("#"):
+                        continue
                     if "=" in line:
                         k, v = line.split("=", 1)
                         kv[k.strip().upper()] = v.strip().strip("'").strip('"')
-                
+
                 if "WEBMASTER_USERNAME" in kv and "WEBMASTER_PASSWORD" in kv:
-                    accounts[kv["WEBMASTER_USERNAME"]] = {"password": kv["WEBMASTER_PASSWORD"], "role": "WEBMASTER", "bdd_division": None}
-                if "BDD1_USERNAME" in kv and "BDD1_PASSWORD" in kv:
-                    accounts[kv["BDD1_USERNAME"]] = {"password": kv["BDD1_PASSWORD"], "role": "BDD_1", "bdd_division": 1}
-                if "BDD2_USERNAME" in kv and "BDD2_PASSWORD" in kv:
-                    accounts[kv["BDD2_USERNAME"]] = {"password": kv["BDD2_PASSWORD"], "role": "BDD_2", "bdd_division": 2}
-                if "BDD3_USERNAME" in kv and "BDD3_PASSWORD" in kv:
-                    accounts[kv["BDD3_USERNAME"]] = {"password": kv["BDD3_PASSWORD"], "role": "BDD_3", "bdd_division": 3}
+                    accounts[kv["WEBMASTER_USERNAME"]] = {
+                        "password": kv["WEBMASTER_PASSWORD"],
+                        "role": "WEBMASTER",
+                        "bdd_division": None,
+                        "full_name": "RHD Central Webmaster",
+                        "designation": "Webmaster",
+                    }
+                for u_key, p_key, role_name, desc_role, bdd_num, desig in env_bdd_specs:
+                    if u_key in kv and p_key in kv:
+                        accounts[kv[u_key]] = {
+                            "password": kv[p_key],
+                            "role": role_name,
+                            "desc_role": desc_role,
+                            "bdd_division": bdd_num,
+                            "full_name": desig,
+                            "designation": desig,
+                        }
         except Exception:
             pass
-            
+
     return accounts
 
 def get_auth_user_from_header(auth_header: Optional[str]) -> Optional[Dict[str, Any]]:
-    """Decodes Basic Auth header and returns matching user account dict, or None."""
+    """
+    Decodes Basic Auth header and authenticates either:
+      1. Built-in Webmap static accounts (webmaster, bdd_1, bdd_2, bdd_3 from .env)
+      2. Active RHD DESC officer accounts via /api/exchange/webmap/auth-verify
+         (Supreme, Webmaster, BDD EE/SDE, Circle/Zone leaders, and Field Division officers).
+    """
     if not auth_header or not auth_header.startswith("Basic "):
         return None
     try:
         encoded = auth_header.split(" ", 1)[1].strip()
         decoded = base64.b64decode(encoded).decode("utf-8")
         username, password = decoded.split(":", 1)
-        accounts = load_auth_accounts()
-        user_info = accounts.get(username)
-        if user_info and user_info["password"] == password:
-            return {"username": username, **user_info}
     except Exception:
-        pass
+        return None
+
+    # 1. Check Webmap static / .env accounts first
+    accounts = load_auth_accounts()
+    user_info = accounts.get(username)
+    if user_info and user_info["password"] == password:
+        return {"username": username, **user_info}
+
+    # 2. Verify live against RHD DESC officer directory
+    try:
+        status_code, body, _ = fetch_from_desc(
+            "/api/exchange/webmap/auth-verify",
+            method="POST",
+            json_body={"username": username, "password": password},
+            timeout=5
+        )
+        if status_code == 200:
+            desc_user = json.loads(body.decode("utf-8"))
+            if desc_user.get("status") == "AUTHENTICATED":
+                return desc_user
+    except Exception as e:
+        print(f"Notice: RHD DESC credential verification skipped/unavailable: {e}")
+
     return None
 
 CACHED_LAYERS = None
@@ -295,22 +431,20 @@ async def get_layers(authorization: Optional[str] = Header(None)):
     base_layers = list(layers)
     CACHED_LAYERS = base_layers
 
-    # Check if caller is authenticated as Webmaster or Bridge Design Division 1/2/3
+    # Check if caller is authenticated (Webmaster, BDD-1/2/3, or RHD DESC Field Division / Circle / Zone officer)
     user = get_auth_user_from_header(authorization)
     demand_layers = []
     if user:
         try:
-            adds_url = f"{ADDS_BASE_URL}/api/exchange/webmap/layers"
-            req = urllib.request.Request(adds_url, headers={"User-Agent": "RHD-Webmap-Portal"})
-            with urllib.request.urlopen(req, timeout=6) as resp:
-                if resp.status == 200:
-                    raw_dl = json.loads(resp.read().decode("utf-8"))
-                    if user["role"] == "WEBMASTER":
-                        demand_layers = raw_dl
-                    elif user.get("bdd_division") in (1, 2, 3):
-                        demand_layers = [l for l in raw_dl if l.get("bdd_division") == user["bdd_division"]]
+            status_code, body, _ = fetch_from_desc("/api/exchange/webmap/layers", timeout=6)
+            if status_code == 200:
+                raw_dl = json.loads(body.decode("utf-8"))
+                if user.get("role") == "WEBMASTER":
+                    demand_layers = raw_dl
+                elif user.get("bdd_division") in (1, 2, 3):
+                    demand_layers = [l for l in raw_dl if l.get("bdd_division") == user["bdd_division"]]
         except Exception as e:
-            print(f"Notice: Failed to fetch demand layers from RHD DESC ({DESC_BASE_URL}): {e}")
+            print(f"Notice: Failed to fetch demand layers from RHD DESC: {e}")
 
     return base_layers + demand_layers
 
@@ -330,12 +464,75 @@ async def verify_demands_auth(authorization: Optional[str] = Header(None)):
     return {
         "status": "AUTHENTICATED",
         "username": user["username"],
+        "full_name": user.get("full_name"),
+        "designation": user.get("designation"),
         "role": user["role"],
-        "bdd_division": user.get("bdd_division")
+        "desc_role": user.get("desc_role"),
+        "bdd_division": user.get("bdd_division"),
+        "field_division_id": user.get("field_division_id"),
+        "field_division_name": user.get("field_division_name"),
+        "field_circle_id": user.get("field_circle_id"),
+        "field_circle_name": user.get("field_circle_name"),
+        "field_zone_id": user.get("field_zone_id"),
+        "field_zone_name": user.get("field_zone_name"),
     }
 
+@app.get("/api/demands/lookup/{code}")
+async def lookup_demand_point(code: str, authorization: Optional[str] = Header(None)):
+    user = get_auth_user_from_header(authorization)
+    if not user:
+        raise HTTPException(status_code=401, detail="Authentication required to locate Demands points")
+    safe_code = re.sub(r"[^a-zA-Z0-9_\-]", "", code or "")
+    try:
+        status_code, body, _ = fetch_from_desc(f"/api/exchange/webmap/lookup/{safe_code}", timeout=6)
+        if status_code == 200:
+            info = json.loads(body.decode("utf-8"))
+            if user["role"] != "WEBMASTER" and user.get("bdd_division") and info.get("bdd_division") != user.get("bdd_division"):
+                raise HTTPException(status_code=403, detail="Unauthorized for this structure's vested Bridge Design Division")
+            return info
+        raise HTTPException(status_code=status_code, detail="Structure tracking code not found")
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Could not reach RHD DESC lookup service: {e}")
+
+def resolve_public_desc_base(request: Request) -> str:
+    """Resolves the browser-facing RHD DESC origin matching the incoming Webmap request host."""
+    explicit = os.getenv("DESC_PUBLIC_URL", "").strip().rstrip("/")
+    if explicit:
+        return explicit
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or ""
+    if "localhost" in host or "127.0.0.1" in host:
+        hostname_only = host.split(":")[0]
+        return f"http://{hostname_only}:8787"
+    return "https://acqform.rhdbridge.com"
+
+@app.get("/api/demands/preview/{acq_type}/{item_id}", response_class=HTMLResponse)
+async def proxy_demand_preview(acq_type: str, item_id: int, request: Request):
+    """Proxies the interactive HTML demand dossier preview from RHD DESC so local & production iframes always resolve cleanly."""
+    if acq_type.lower() not in ("bridge", "culvert"):
+        raise HTTPException(status_code=400, detail="Invalid structure type")
+    public_desc = resolve_public_desc_base(request)
+    try:
+        import urllib.parse
+        qs = urllib.parse.urlencode({"desc_base": public_desc})
+        status_code, body, _ = fetch_from_desc(f"/api/exchange/webmap/preview/{acq_type.lower()}/{item_id}?{qs}", timeout=8)
+        if status_code == 200:
+            return HTMLResponse(content=body.decode("utf-8"))
+        raise HTTPException(status_code=status_code, detail="Demand preview not found")
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Could not load demand dossier preview: {e}")
+
 @app.get("/api/layers/{table_name}")
-async def get_layer_data(table_name: str, authorization: Optional[str] = Header(None), db: AsyncSession = Depends(get_db)):
+async def get_layer_data(
+    table_name: str,
+    request: Request,
+    include_examples: bool = False,
+    authorization: Optional[str] = Header(None),
+    db: AsyncSession = Depends(get_db)
+):
     if not re.match(r"^[a-z0-9_]+$", table_name):
         raise HTTPException(status_code=400, detail="Invalid table name")
 
@@ -346,13 +543,30 @@ async def get_layer_data(table_name: str, authorization: Optional[str] = Header(
         m = re.match(r"^demand_bdd_([123])_", table_name)
         if m and user["role"] != "WEBMASTER" and user.get("bdd_division") != int(m.group(1)):
             raise HTTPException(status_code=403, detail="Unauthorized for this Bridge Design Division")
-        
-        adds_url = f"{ADDS_BASE_URL}/api/exchange/webmap/geojson/{table_name}"
+
+        import urllib.parse
+        q_params: Dict[str, Any] = {"include_examples": "true" if include_examples else "false"}
+        if user.get("field_division_id") is not None:
+            q_params["field_division_id"] = user["field_division_id"]
+        elif user.get("field_circle_id") is not None:
+            q_params["field_circle_id"] = user["field_circle_id"]
+        elif user.get("field_zone_id") is not None:
+            q_params["field_zone_id"] = user["field_zone_id"]
+
+        qs = urllib.parse.urlencode(q_params)
+        public_desc = resolve_public_desc_base(request)
         try:
-            req = urllib.request.Request(adds_url, headers={"User-Agent": "RHD-Webmap-Portal"})
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                if resp.status == 200:
-                    return json.loads(resp.read().decode("utf-8"))
+            status_code, body, _ = fetch_from_desc(f"/api/exchange/webmap/geojson/{table_name}?{qs}", timeout=10)
+            if status_code == 200:
+                geojson_payload = json.loads(body.decode("utf-8"))
+                # Normalize browser deep-link URLs to match the incoming Webmap host origin
+                for feat in geojson_payload.get("features", []):
+                    props = feat.get("properties") or {}
+                    for url_key in ("desc_dossier_url", "adds_dossier_url"):
+                        val = props.get(url_key)
+                        if isinstance(val, str):
+                            props[url_key] = re.sub(r"^https?://[^/]+", public_desc, val)
+                return geojson_payload
         except Exception as e:
             print(f"Error proxying demand layer {table_name} from RHD DESC: {e}")
             return {"type": "FeatureCollection", "features": []}

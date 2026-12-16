@@ -39,6 +39,7 @@ venv/
 
 # Secrets (CRITICAL)
 .env
+CREDENTIALS.md
 secret*
 *.pem
 Kvi-laptop-2.txt
