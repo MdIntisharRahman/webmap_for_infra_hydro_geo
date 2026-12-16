@@ -15,8 +15,8 @@ WORKDIR /app
 # Copy dependency definition files
 COPY pyproject.toml uv.lock ./
 
-# Install python dependencies via uv
-RUN uv sync --frozen
+# Install python dependencies via uv (pin to Python 3.14 for prebuilt manylinux wheels)
+RUN uv sync --frozen --python 3.14
 
 # Copy source code and maps
 COPY backend/ backend/
