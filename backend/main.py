@@ -1226,6 +1226,371 @@ async def stage_borelog(request: Request, db: AsyncSession = Depends(get_db)):
 
     return {"status": "ok", "f_file": f_file, "uid": uid}
 
+# ============================================================================
+# RHD DESC (ACQFORM) <-> WEBMAP BORELOG SERVER-TO-SERVER SYNC API
+# ============================================================================
+
+def get_desc_sync_secret() -> str:
+    secret = os.getenv("DESC_WEBMAP_SHARED_SECRET", "").strip()
+    if secret:
+        return secret
+    env_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".env"))
+    if os.path.exists(env_path):
+        try:
+            with open(env_path, "r", encoding="utf-8") as ef:
+                for line in ef:
+                    line = line.strip()
+                    if line.startswith("DESC_WEBMAP_SHARED_SECRET="):
+                        return line.split("=", 1)[1].strip().strip("'").strip('"')
+        except Exception:
+            pass
+    return "rhd-desc-webmap-borelog-sync-2026"
+
+def verify_desc_sync_secret(x_desc_sync_secret: Optional[str] = Header(None)):
+    expected = get_desc_sync_secret()
+    if not isinstance(x_desc_sync_secret, str) or x_desc_sync_secret.strip() != expected:
+        raise HTTPException(status_code=401, detail="Invalid or missing DESC sync secret")
+    return True
+
+def _normalize_borelog_uid(original_name: str, staged_dir: str, pub_dir: str, existing_uid: Optional[str] = None) -> Tuple[str, str, str, str]:
+    """
+    Returns (b_name, borelog_id, uid, f_file) following the 56-char RHD borelog convention.
+    Reuses existing_uid when updating an existing borehole (upsert-in-place).
+    """
+    if existing_uid:
+        clean_uid = re.sub(r'[^A-Za-z0-9_\-]', '_', existing_uid.strip())
+        if len(clean_uid) >= 20:
+            parts = clean_uid.split("-")
+            if len(parts) >= 3:
+                b_name = "-".join(parts[:-2])[:38]
+                borelog_id = parts[-2] + parts[-1]
+            else:
+                b_name = clean_uid[:38]
+                borelog_id = clean_uid[-16:]
+            return b_name, borelog_id, clean_uid, f"{clean_uid}.JSON"
+
+    b_name = re.sub(r'[\\/*?:"<>|]', '_', original_name or "UNKNOWN")
+    if len(b_name) > 38:
+        b_name = b_name[:38]
+    elif len(b_name) < 38:
+        needed = 38 - len(b_name)
+        if needed == 1:
+            b_name = b_name + "-"
+        else:
+            b_name = b_name + "-" + "".join(random.choices(string.ascii_letters + string.digits, k=needed - 1))
+
+    date_str = datetime.now().strftime("%d%m%Y")
+    while True:
+        rand_str = generate_borelog_id()
+        borelog_id = date_str + rand_str
+        uid = f"{b_name}-{date_str}-{rand_str}"
+        f_file = f"{uid}.JSON"
+        if not os.path.exists(os.path.join(staged_dir, f_file)) and not os.path.exists(os.path.join(pub_dir, f_file)):
+            return b_name, borelog_id, uid, f_file
+
+def _upsert_feature_in_geojson(geojson_path: str, feature: Dict[str, Any], uid: str) -> None:
+    data = {"type": "FeatureCollection", "features": []}
+    if os.path.exists(geojson_path):
+        try:
+            with open(geojson_path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    data = loaded
+        except Exception:
+            pass
+    feats = [
+        ft for ft in data.get("features", [])
+        if ft.get("properties", {}).get("uid") != uid
+    ]
+    feats.append(feature)
+    data["type"] = "FeatureCollection"
+    data["features"] = feats
+    with open(geojson_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+
+def _remove_feature_from_geojson(geojson_path: str, uid: str) -> None:
+    if not os.path.exists(geojson_path):
+        return
+    try:
+        with open(geojson_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        feats = data.get("features", [])
+        new_feats = [ft for ft in feats if ft.get("properties", {}).get("uid") != uid]
+        if len(new_feats) != len(feats):
+            data["features"] = new_feats
+            with open(geojson_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+    except Exception as e:
+        print(f"Warning: Failed removing uid '{uid}' from {geojson_path}: {e}")
+
+@app.post("/api/borelog/ingest-from-desc")
+async def ingest_borelog_from_desc(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    _: bool = Depends(verify_desc_sync_secret)
+):
+    """
+    Receives a canonical Webmap Borelog GeoJSON Feature from RHD DESC (acqform),
+    validates it with the exact same geotechnical rules, and upserts it into either
+    awaiting_borelogs (staged) or appended_borelogs (published) with zero duplicate pins.
+    """
+    body = await request.json()
+    payload = body.get("payload")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Missing canonical borelog 'payload' object")
+
+    publish_mode = str(body.get("publish_mode", "staged")).strip().lower()
+    if publish_mode not in ("staged", "published"):
+        publish_mode = "staged"
+
+    validation_errors = validate_borelog_payload(payload)
+    if validation_errors:
+        raise HTTPException(status_code=422, detail=validation_errors)
+
+    props = payload.setdefault("properties", {})
+    original_name = str(props.get("borelog_name") or props.get("name") or body.get("structure_code") or "DESC-BH")
+
+    maps_root = os.path.join(os.path.dirname(__file__), "..", "Maps")
+    staged_dir = os.path.join(maps_root, "borelogs", "staged")
+    pub_dir = os.path.join(maps_root, "borelogs", "published")
+    os.makedirs(staged_dir, exist_ok=True)
+    os.makedirs(pub_dir, exist_ok=True)
+
+    b_name, borelog_id, uid, f_file = _normalize_borelog_uid(
+        original_name=original_name,
+        staged_dir=staged_dir,
+        pub_dir=pub_dir,
+        existing_uid=body.get("uid") or props.get("uid"),
+    )
+
+    # Stamp canonical metadata & DESC linkage onto payload properties
+    props["borelog_name"] = b_name
+    props["borelog_id"] = borelog_id
+    props["uid"] = uid
+    if body.get("structure_code"):
+        props["desc_structure_code"] = body["structure_code"]
+    if body.get("acquisition_type"):
+        props["desc_acquisition_type"] = body["acquisition_type"]
+    if body.get("acquisition_id") is not None:
+        props["desc_acquisition_id"] = body["acquisition_id"]
+    if body.get("borehole_no") is not None:
+        props["borehole_no"] = body["borehole_no"]
+
+    is_published = (publish_mode == "published")
+    target_dir = pub_dir if is_published else staged_dir
+    other_dir = staged_dir if is_published else pub_dir
+    target_file_path = os.path.join(target_dir, f_file)
+    other_file_path = os.path.join(other_dir, f_file)
+
+    with open(target_file_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+    if os.path.exists(other_file_path):
+        try:
+            os.remove(other_file_path)
+        except Exception:
+            pass
+
+    coords = payload.get("geometry", {}).get("coordinates", [0, 0])
+    lat, lon = float(coords[0]), float(coords[1])
+    if lat > lon:
+        lat, lon = lon, lat
+
+    project = str(props.get("project") or body.get("structure_code") or "")
+    client = str(props.get("client") or "RHD")
+
+    if is_published:
+        target_table = "appended_borelogs"
+        keys_str = "'[borelog_name, Borelog Name], [borelog_id, ID], [xcoord, Easting], [ycoord, Northing], [f_file(=>{type:file, format:JSON, location: `./Maps/borelogs/published/`}, See Borelog, imodal, borelog-modal=>),Details]'"
+        f_class_color = "#3b82f6"
+    else:
+        target_table = "awaiting_borelogs"
+        keys_str = "'[borelog_name, Borelog Name], [borelog_id, ID], [xcoord, Easting], [ycoord, Northing], [f_file(=>{type:file, format:JSON, location: `./Maps/borelogs/staged/`}, See Borelog, imodal, borelog-modal=>),Details]'"
+        f_class_color = "#ff4053"
+
+    # Upsert in PostGIS (remove any previous row with this UID across both tables first)
+    try:
+        await db.execute(text("DELETE FROM awaiting_borelogs WHERE uid = :uid OR f_file = :f_file"), {"uid": uid, "f_file": f_file})
+        await db.execute(text("DELETE FROM appended_borelogs WHERE uid = :uid OR f_file = :f_file"), {"uid": uid, "f_file": f_file})
+        insert_q = text(f"""
+            INSERT INTO {target_table} (geom, borelog_id, project, client, f_file, borelog_name, "keys", f_class_color, xcoord, ycoord, uid)
+            VALUES (
+                ST_SetSRID(ST_MakePoint(:lon, :lat), 4326),
+                :borelog_id, :project, :client, :f_file, :borelog_name, :keys, :f_class_color, :lon, :lat, :uid
+            )
+        """)
+        await db.execute(insert_q, {
+            "lon": lon,
+            "lat": lat,
+            "borelog_id": borelog_id,
+            "project": project,
+            "client": client,
+            "f_file": f_file,
+            "borelog_name": b_name,
+            "uid": uid,
+            "keys": keys_str,
+            "f_class_color": f_class_color,
+        })
+        await db.commit()
+    except Exception as db_err:
+        print(f"Notice: PostGIS borelog upsert skipped/failed for {uid} ({db_err}); GeoJSON files remain synced.")
+
+    feature_record = {
+        "type": "Feature",
+        "properties": {
+            "borelog_id": borelog_id,
+            "project": project,
+            "client": client,
+            "borelog_name": b_name,
+            "xcoord": lon,
+            "ycoord": lat,
+            "keys": keys_str,
+            "f_class_color": f_class_color,
+            "uid": uid,
+            "f_file": f_file,
+            "desc_structure_code": props.get("desc_structure_code"),
+        },
+        "geometry": {
+            "type": "Point",
+            "coordinates": [lon, lat],
+        },
+    }
+
+    awaiting_geojson = os.path.join(maps_root, "awaiting_borelogs.geojson")
+    appended_geojson = os.path.join(maps_root, "appended_borelogs.geojson")
+    if is_published:
+        _remove_feature_from_geojson(awaiting_geojson, uid)
+        _upsert_feature_in_geojson(appended_geojson, feature_record, uid)
+    else:
+        _remove_feature_from_geojson(appended_geojson, uid)
+        _upsert_feature_in_geojson(awaiting_geojson, feature_record, uid)
+
+    return {
+        "status": "ok",
+        "uid": uid,
+        "borelog_id": borelog_id,
+        "f_file": f_file,
+        "layer": target_table,
+        "publish_mode": publish_mode,
+    }
+
+@app.post("/api/borelog/promote-from-desc/{uid}")
+async def promote_borelog_from_desc(
+    uid: str,
+    db: AsyncSession = Depends(get_db),
+    _: bool = Depends(verify_desc_sync_secret)
+):
+    """
+    Option 1C workflow hook: promotes a DESC-originated borelog from Awaiting Borelogs (staged)
+    to Appended Borelogs (published) when the parent DESC demand is transmitted/approved into BDD.
+    """
+    safe_uid = re.sub(r'[^A-Za-z0-9_\-]', '_', uid.strip())
+    f_file = f"{safe_uid}.JSON"
+    maps_root = os.path.join(os.path.dirname(__file__), "..", "Maps")
+    staged_path = os.path.join(maps_root, "borelogs", "staged", f_file)
+    pub_path = os.path.join(maps_root, "borelogs", "published", f_file)
+
+    if os.path.exists(pub_path) and not os.path.exists(staged_path):
+        return {"status": "ok", "uid": safe_uid, "f_file": f_file, "layer": "appended_borelogs", "already_published": True}
+
+    if not os.path.exists(staged_path):
+        raise HTTPException(status_code=404, detail=f"Staged borelog not found for UID '{safe_uid}'")
+
+    with open(staged_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    os.makedirs(os.path.dirname(pub_path), exist_ok=True)
+    shutil.move(staged_path, pub_path)
+
+    props = data.get("properties", {})
+    borelog_id = props.get("borelog_id", safe_uid[-16:])
+    project = props.get("project", "")
+    client = props.get("client", "RHD")
+    b_name = props.get("borelog_name", safe_uid[:38])
+    coords = data.get("geometry", {}).get("coordinates", [0, 0])
+    lat, lon = float(coords[0]), float(coords[1])
+    if lat > lon:
+        lat, lon = lon, lat
+
+    keys_str = "'[borelog_name, Borelog Name], [borelog_id, ID], [xcoord, Easting], [ycoord, Northing], [f_file(=>{type:file, format:JSON, location: `./Maps/borelogs/published/`}, See Borelog, imodal, borelog-modal=>),Details]'"
+    f_class_color = "#3b82f6"
+
+    try:
+        await db.execute(text("DELETE FROM awaiting_borelogs WHERE uid = :uid OR f_file = :f_file"), {"uid": safe_uid, "f_file": f_file})
+        await db.execute(text("DELETE FROM appended_borelogs WHERE uid = :uid OR f_file = :f_file"), {"uid": safe_uid, "f_file": f_file})
+        await db.execute(text("""
+            INSERT INTO appended_borelogs (geom, borelog_id, project, client, f_file, borelog_name, "keys", f_class_color, xcoord, ycoord, uid)
+            VALUES (
+                ST_SetSRID(ST_MakePoint(:lon, :lat), 4326),
+                :borelog_id, :project, :client, :f_file, :borelog_name, :keys, :f_class_color, :lon, :lat, :uid
+            )
+        """), {
+            "lon": lon,
+            "lat": lat,
+            "borelog_id": borelog_id,
+            "project": project,
+            "client": client,
+            "f_file": f_file,
+            "borelog_name": b_name,
+            "uid": safe_uid,
+            "keys": keys_str,
+            "f_class_color": f_class_color,
+        })
+        await db.commit()
+    except Exception as db_err:
+        print(f"Notice: PostGIS borelog promotion skipped/failed for {safe_uid} ({db_err}); GeoJSON files remain synced.")
+
+    feature_record = {
+        "type": "Feature",
+        "properties": {
+            "borelog_id": borelog_id,
+            "project": project,
+            "client": client,
+            "borelog_name": b_name,
+            "xcoord": lon,
+            "ycoord": lat,
+            "keys": keys_str,
+            "f_class_color": f_class_color,
+            "uid": safe_uid,
+            "f_file": f_file,
+            "desc_structure_code": props.get("desc_structure_code"),
+        },
+        "geometry": {
+            "type": "Point",
+            "coordinates": [lon, lat],
+        },
+    }
+    _remove_feature_from_geojson(os.path.join(maps_root, "awaiting_borelogs.geojson"), safe_uid)
+    _upsert_feature_in_geojson(os.path.join(maps_root, "appended_borelogs.geojson"), feature_record, safe_uid)
+
+    return {"status": "ok", "uid": safe_uid, "f_file": f_file, "layer": "appended_borelogs", "publish_mode": "published"}
+
+@app.delete("/api/borelog/from-desc/{uid}")
+async def delete_borelog_from_desc(
+    uid: str,
+    db: AsyncSession = Depends(get_db),
+    _: bool = Depends(verify_desc_sync_secret)
+):
+    """Removes a DESC-linked borelog from staged/published directories, PostGIS, and GeoJSON layers."""
+    safe_uid = re.sub(r'[^A-Za-z0-9_\-]', '_', uid.strip())
+    f_file = f"{safe_uid}.JSON"
+    maps_root = os.path.join(os.path.dirname(__file__), "..", "Maps")
+    for sub in ("staged", "published"):
+        p = os.path.join(maps_root, "borelogs", sub, f_file)
+        if os.path.exists(p):
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+    try:
+        await db.execute(text("DELETE FROM awaiting_borelogs WHERE uid = :uid OR f_file = :f_file"), {"uid": safe_uid, "f_file": f_file})
+        await db.execute(text("DELETE FROM appended_borelogs WHERE uid = :uid OR f_file = :f_file"), {"uid": safe_uid, "f_file": f_file})
+        await db.commit()
+    except Exception:
+        pass
+    _remove_feature_from_geojson(os.path.join(maps_root, "awaiting_borelogs.geojson"), safe_uid)
+    _remove_feature_from_geojson(os.path.join(maps_root, "appended_borelogs.geojson"), safe_uid)
+    return {"status": "ok", "uid": safe_uid}
+
 @app.get("/api/borelog/auth")
 async def verify_auth(username: str = Depends(check_admin)):
     return {"status": "success"}

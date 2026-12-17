@@ -54,6 +54,34 @@
             overflow: hidden;
         }
 
+        /* Compact seamless layout when embedded inside RHD DESC TAB-06 */
+        body.embed-desc {
+            background: transparent;
+            padding: 0;
+            overflow-x: hidden;
+            overflow-y: auto;
+        }
+
+        body.embed-desc .container {
+            max-width: 100%;
+            border-radius: 8px;
+            box-shadow: none;
+            border: 1px solid #e2e8f0;
+        }
+
+        body.embed-desc .header {
+            padding: 20px 28px;
+        }
+
+        body.embed-desc .section {
+            margin-bottom: 1.75rem;
+            padding: 1.35rem 1.5rem;
+        }
+
+        body.embed-desc .btn-holder {
+            padding: 16px 24px 24px 24px;
+        }
+
         .header {
             padding: 48px 40px;
             border-bottom: 1px solid var(--border-color);
@@ -329,6 +357,100 @@
 
         #preview-btn.btn:hover {
             background-color: var(--accent-blue);
+        }
+
+        /* Press-and-Hold Submit Button Mechanics (preserves .btn width, height, padding, margin, color, border-radius) */
+        .submit-hold-wrap {
+            display: inline-flex;
+            flex-direction: column;
+            align-items: center;
+        }
+
+        #submit-btn.btn {
+            user-select: none;
+            -webkit-user-select: none;
+            touch-action: none;
+            transition: transform 0.1s ease;
+        }
+
+        #submit-btn.btn:active,
+        #submit-btn.btn.holding {
+            transform: scale(0.985);
+        }
+
+        #submit-btn.btn .hc-fill {
+            position: absolute;
+            left: 0;
+            top: 0;
+            bottom: 0;
+            width: 0;
+            background: #279b52;
+            z-index: 1;
+            pointer-events: none;
+        }
+
+        #submit-btn.btn .hc-label {
+            position: relative;
+            z-index: 2;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 7px;
+        }
+
+        #submit-btn.btn.done,
+        #submit-btn.btn.done:hover {
+            background-color: #16a34a;
+            border-color: #16a34a;
+        }
+
+        #submit-btn.btn.done .hc-fill {
+            background: #16a34a;
+        }
+
+        #submit-btn.btn .hc-tick {
+            display: none;
+            width: 17px;
+            height: 17px;
+            flex-shrink: 0;
+        }
+
+        #submit-btn.btn.done .hc-tick {
+            display: block;
+            animation: tickPop 0.28s ease-out both;
+        }
+
+        #submit-btn.btn .hc-tick path {
+            stroke-dasharray: 24;
+            stroke-dashoffset: 24;
+        }
+
+        #submit-btn.btn.done .hc-tick path {
+            animation: tickDraw 0.3s ease-out 0.05s forwards;
+        }
+
+        @keyframes tickPop {
+            0% { transform: scale(0.5); opacity: 0; }
+            70% { transform: scale(1.12); opacity: 1; }
+            100% { transform: scale(1); opacity: 1; }
+        }
+
+        @keyframes tickDraw {
+            to { stroke-dashoffset: 0; }
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            #submit-btn.btn.done .hc-tick { animation: none; }
+            #submit-btn.btn.done .hc-tick path { animation: none; stroke-dashoffset: 0; }
+        }
+
+        .hc-status {
+            margin-top: 6px;
+            font-size: 11px;
+            color: var(--text-muted);
+            font-weight: 600;
+            min-height: 15px;
+            text-align: center;
         }
 
         /* .btn-outline[id="preview-btn"] {
@@ -1026,13 +1148,23 @@
             </div>
 
 
-            <div class="btn-holder">
+            <div class="btn-holder" style="align-items: flex-start;">
                 <button type="button" id="preview-btn" class="btn">
                     Preview Borelog
                 </button>
-                <button type="submit" id="submit-btn" class="btn">
-                    Submit Borelog for Approval
-                </button>
+                <div class="submit-hold-wrap" id="submit-hold-wrap">
+                    <button type="button" id="submit-btn" class="btn" aria-describedby="submit-hold-status">
+                        <span class="hc-fill" id="submit-hold-fill" aria-hidden="true"></span>
+                        <span class="hc-label" id="submit-hold-label">
+                            <svg class="hc-tick" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"
+                                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M5 13l4 4L19 7" />
+                            </svg>
+                            <span id="submit-btn-text">Submit Borelog for Approval</span>
+                        </span>
+                    </button>
+                    <p class="hc-status" id="submit-hold-status" role="status" aria-live="polite">Press and hold for 3s</p>
+                </div>
             </div>
 
         </form>
@@ -1043,7 +1175,7 @@
     <script src="resources/exceljs.min.js"></script>
     <script src="resources/MultiTab_XLSX_Export_Engine.js?v=18"></script>
     <script src="resources/BorelogVisualizer.js?v=17"></script>
-    <script src="borelog-form.js?v=16"></script>
+    <script src="borelog-form.js?v=18"></script>
 
 
     <!-- Preview Modal -->

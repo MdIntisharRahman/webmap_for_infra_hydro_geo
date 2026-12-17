@@ -676,20 +676,130 @@ function validateFormIgnoringEmptyRows() {
     return isValid;
 }
 
-document.getElementById('submit-btn').addEventListener('click', (e) => {
-    if (!validateFormIgnoringEmptyRows()) {
-        e.preventDefault(); // Stop submission if invalid
+const _urlParamsInit = new URLSearchParams(window.location.search);
+const IS_DESC_EMBED = _urlParamsInit.get('embed') === 'desc';
+let _descParentOrigin = '*';
+let _descReadOnly = _urlParamsInit.get('readonly') === '1';
+
+function getDefaultSubmitLabel() {
+    return IS_DESC_EMBED ? 'Save & Sync Borelog' : 'Submit Borelog for Approval';
+}
+
+function setSubmitButtonLabel(text) {
+    const labelEl = document.getElementById('submit-btn-text');
+    if (labelEl) {
+        labelEl.textContent = text;
+    } else {
+        const btn = document.getElementById('submit-btn');
+        if (btn) btn.textContent = text;
     }
+}
+
+function isTrustedDescOrigin(origin) {
+    if (!origin) return false;
+    if (origin === window.location.origin) return true;
+    return /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin) ||
+        /^https:\/\/([a-z0-9-]+\.)?rhdbridge\.com$/i.test(origin);
+}
+
+function postHeightToDescParent() {
+    if (!IS_DESC_EMBED || !window.parent || window.parent === window) return;
+    const container = document.querySelector('.container');
+    const h = container ? Math.ceil(container.scrollHeight + 24) : document.documentElement.scrollHeight;
+    window.parent.postMessage({ type: 'DESC_BORELOG_HEIGHT', height: Math.max(h, 640) }, _descParentOrigin);
+}
+
+function applyDescReadOnlyMode(readOnly) {
+    _descReadOnly = Boolean(readOnly);
+    const form = document.getElementById('borelogForm');
+    if (!form) return;
+
+    form.querySelectorAll('input, select, textarea').forEach(el => {
+        el.disabled = _descReadOnly;
+    });
+    form.querySelectorAll('.insert-btn, .del-btn, .btn-outline, .upload-btn').forEach(el => {
+        el.style.pointerEvents = _descReadOnly ? 'none' : '';
+        el.style.opacity = _descReadOnly ? '0.45' : '';
+    });
+
+    const submitWrap = document.getElementById('submit-hold-wrap');
+    const submitBtn = document.getElementById('submit-btn');
+    if (submitWrap) {
+        submitWrap.style.display = _descReadOnly ? 'none' : '';
+    }
+    if (submitBtn) {
+        submitBtn.disabled = _descReadOnly;
+        submitBtn.style.display = _descReadOnly ? 'none' : '';
+        if (!_descReadOnly && window._resetSubmitHoldBtn) {
+            window._resetSubmitHoldBtn();
+        }
+    }
+}
+
+function resetBorelogFormWithPrefill(prefill = {}) {
+    const form = document.getElementById('borelogForm');
+    if (form) form.reset();
+
+    ['strata', 'spt', 'atterberg', 'grain_size', 'shear', 'consolidation', 'triaxial', 'cpt'].forEach(type => {
+        const tbody = document.getElementById(`${type}-body`);
+        if (tbody) {
+            tbody.innerHTML = '';
+            addRow(`${type}-body`);
+        }
+    });
+
+    const setVal = (id, val) => {
+        const el = document.getElementById(id);
+        if (el && val !== undefined && val !== null) el.value = String(val);
+    };
+
+    setVal('borelog_name', prefill.borelog_name || '');
+    setVal('client', prefill.client || 'Roads and Highways Department (RHD)');
+    setVal('project', prefill.project || '');
+    setVal('location', prefill.location || '');
+    setVal('coordinates', prefill.coordinates || '');
+    setVal('engineering_team', prefill.engineering_team || '');
+    setVal('drilling_team', prefill.engineering_team || '');
+    setVal('supervisor', prefill.supervisor || '');
+    setVal('rl_m', prefill.rl_m !== undefined && prefill.rl_m !== null ? prefill.rl_m : '');
+    setVal('depth_m', prefill.depth_m !== undefined && prefill.depth_m !== null ? prefill.depth_m : '');
+    setVal('water_table_m', prefill.water_table_m !== undefined && prefill.water_table_m !== null ? prefill.water_table_m : '');
+    setVal('comments', prefill.comments || '');
+
+    setTimeout(postHeightToDescParent, 60);
+}
+
+// Prevent accidental Enter-key or synthetic form submit without completing the 3-second hold
+document.getElementById('borelogForm').addEventListener('submit', (e) => {
+    e.preventDefault();
 });
 
-document.getElementById('borelogForm').addEventListener('submit', async (e) => {
-    e.preventDefault();
+async function executeBorelogSubmission() {
+    if (_descReadOnly) return;
+
     const btn = document.getElementById('submit-btn');
+    const statusEl = document.getElementById('submit-hold-status');
+    if (!validateFormIgnoringEmptyRows()) {
+        if (window._resetSubmitHoldBtn) window._resetSubmitHoldBtn('Complete required fields first');
+        return;
+    }
+
     btn.disabled = true;
-    btn.textContent = "Submitting...";
+    setSubmitButtonLabel(IS_DESC_EMBED ? 'Saving & Syncing...' : 'Submitting...');
+    if (statusEl) statusEl.textContent = IS_DESC_EMBED ? 'Saving to DESC & syncing Webmap…' : 'Submitting borelog…';
 
     try {
         const payload = gatherBorelogData();
+
+        // Embedded inside RHD DESC: hand canonical validated GeoJSON to parent DESC workspace
+        if (IS_DESC_EMBED && window.parent && window.parent !== window) {
+            window.parent.postMessage({
+                type: 'DESC_BORELOG_SUBMIT',
+                payload: payload
+            }, _descParentOrigin);
+            return;
+        }
+
         const isLocal = (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1") && window.location.port !== "8484";
         const API_BASE_URL = isLocal ? `http://${window.location.hostname || "localhost"}:8484/api` : "/api";
         const response = await fetch(`${API_BASE_URL}/borelog/stage`, {
@@ -699,13 +809,16 @@ document.getElementById('borelogForm').addEventListener('submit', async (e) => {
         });
 
         if (response.ok) {
+            if (window._markSubmitHoldDone) window._markSubmitHoldDone('Submitted');
             showToast(' ✔ Borelog successfully staged for approval!', false, 5000);
             document.getElementById('borelogForm').reset();
-            // Clear arrays
             document.querySelectorAll('tbody').forEach(tbody => tbody.innerHTML = '');
             ['strata', 'spt', 'atterberg', 'grain_size', 'shear', 'consolidation', 'triaxial', 'cpt'].forEach(type => {
                 addRow(`${type}-body`);
             });
+            setTimeout(() => {
+                if (window._resetSubmitHoldBtn) window._resetSubmitHoldBtn();
+            }, 2200);
         } else {
             let errorText = await response.text();
             try {
@@ -718,6 +831,7 @@ document.getElementById('borelogForm').addEventListener('submit', async (e) => {
                 }
             } catch (_) { }
             showToast(`<strong> ✘ Submission Rejected:</strong><br>${errorText}`, true, 12000);
+            if (window._resetSubmitHoldBtn) window._resetSubmitHoldBtn('Submission rejected — review & hold again');
         }
     } catch (error) {
         if (error.htmlMessage) {
@@ -725,11 +839,154 @@ document.getElementById('borelogForm').addEventListener('submit', async (e) => {
         } else {
             showToast(` ✘ Validation Error: ${error.message}`, true, 9000);
         }
+        if (window._resetSubmitHoldBtn) window._resetSubmitHoldBtn('Validation failed — fix & hold again');
     } finally {
-        btn.disabled = false;
-        btn.textContent = "Submit Borelog for Approval";
+        if (!IS_DESC_EMBED) {
+            btn.disabled = false;
+        }
     }
-});
+}
+
+// 3-Second Press-and-Hold Controller for #submit-btn (works on mouse, touch, and keyboard)
+(() => {
+    const btn = document.getElementById('submit-btn');
+    const fill = document.getElementById('submit-hold-fill');
+    const statusEl = document.getElementById('submit-hold-status');
+    if (!btn || !fill) return;
+
+    const HOLD_MS = 3000;
+    let startTime = 0;
+    let raf = null;
+    let transitionTimer = null;
+    let activePointerId = null;
+    let holding = false;
+    let done = false;
+
+    function reset(statusText) {
+        holding = false;
+        done = false;
+        activePointerId = null;
+        if (raf !== null) {
+            cancelAnimationFrame(raf);
+            raf = null;
+        }
+        clearTimeout(transitionTimer);
+        transitionTimer = null;
+        btn.classList.remove('holding', 'done');
+        btn.disabled = _descReadOnly;
+        fill.style.transition = '';
+        fill.style.width = '0%';
+        setSubmitButtonLabel(getDefaultSubmitLabel());
+        if (statusEl) statusEl.textContent = statusText || 'Press and hold for 3s';
+    }
+
+    function markDone(doneLabel) {
+        holding = false;
+        activePointerId = null;
+        if (raf !== null) {
+            cancelAnimationFrame(raf);
+            raf = null;
+        }
+        done = true;
+        btn.classList.remove('holding');
+        btn.classList.add('done');
+        fill.style.transition = '';
+        fill.style.width = '100%';
+        setSubmitButtonLabel(doneLabel || 'Submitted');
+        if (statusEl) statusEl.textContent = 'Action confirmed';
+    }
+
+    window._resetSubmitHoldBtn = reset;
+    window._markSubmitHoldDone = markDone;
+
+    function frame(now) {
+        const elapsed = now - startTime;
+        const progress = Math.max(0, Math.min(1, elapsed / HOLD_MS));
+        fill.style.width = (progress * 100) + '%';
+        if (progress >= 1) {
+            holding = false;
+            activePointerId = null;
+            btn.classList.remove('holding');
+            cancelAnimationFrame(raf);
+            raf = null;
+            fill.style.width = '100%';
+            executeBorelogSubmission();
+            return;
+        }
+        raf = requestAnimationFrame(frame);
+    }
+
+    function start() {
+        if (holding || btn.disabled || _descReadOnly) return;
+        if (done) reset();
+        clearTimeout(transitionTimer);
+        transitionTimer = null;
+        fill.style.transition = '';
+
+        holding = true;
+        btn.classList.add('holding');
+        startTime = performance.now();
+        if (statusEl) statusEl.textContent = 'Keep holding\u2026';
+        raf = requestAnimationFrame(frame);
+    }
+
+    function cancel() {
+        if (!holding || done) return;
+        holding = false;
+        activePointerId = null;
+        btn.classList.remove('holding');
+        if (raf !== null) {
+            cancelAnimationFrame(raf);
+            raf = null;
+        }
+
+        fill.style.transition = 'width 0.2s';
+        fill.style.width = '0%';
+        if (statusEl) statusEl.textContent = 'Released too soon \u2014 hold for 3s';
+
+        clearTimeout(transitionTimer);
+        transitionTimer = setTimeout(() => {
+            fill.style.transition = '';
+            transitionTimer = null;
+        }, 220);
+    }
+
+    btn.addEventListener('pointerdown', (e) => {
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        if (holding || btn.disabled || _descReadOnly) return;
+        activePointerId = e.pointerId;
+        try { btn.setPointerCapture(e.pointerId); } catch (_) {}
+        start();
+    });
+
+    btn.addEventListener('pointerup', (e) => {
+        if (activePointerId !== null && e.pointerId !== activePointerId) return;
+        cancel();
+    });
+
+    btn.addEventListener('pointercancel', (e) => {
+        if (activePointerId !== null && e.pointerId !== activePointerId) return;
+        cancel();
+    });
+
+    btn.addEventListener('lostpointercapture', cancel);
+
+    btn.addEventListener('keydown', (e) => {
+        if (e.key !== ' ' && e.key !== 'Enter') return;
+        e.preventDefault();
+        if (e.repeat) return;
+        start();
+    });
+
+    btn.addEventListener('keyup', (e) => {
+        if (e.key !== ' ' && e.key !== 'Enter') return;
+        e.preventDefault();
+        cancel();
+    });
+
+    btn.addEventListener('blur', cancel);
+    btn.addEventListener('contextmenu', (e) => e.preventDefault());
+})();
 
 
 document.getElementById('preview-btn').addEventListener('click', () => {
@@ -794,9 +1051,59 @@ document.getElementById('upload-json').addEventListener('change', (e) => {
     reader.readAsText(file);
 });
 
-// Auto-load staged JSON if provided in URL
+// Auto-load staged JSON if provided in URL or initialize RHD DESC embed bridge
 window.addEventListener('DOMContentLoaded', async () => {
     const urlParams = new URLSearchParams(window.location.search);
+
+    if (IS_DESC_EMBED) {
+        document.body.classList.add('embed-desc');
+        setSubmitButtonLabel('Save & Sync Borelog');
+        applyDescReadOnlyMode(_descReadOnly);
+
+        window.addEventListener('message', (event) => {
+            if (!isTrustedDescOrigin(event.origin)) return;
+            const msg = event.data;
+            if (!msg || typeof msg !== 'object') return;
+            _descParentOrigin = event.origin;
+
+            if (msg.type === 'DESC_BORELOG_INIT') {
+                if (msg.existingGeoJson && typeof msg.existingGeoJson === 'object') {
+                    populateFormFromJson(msg.existingGeoJson);
+                } else {
+                    resetBorelogFormWithPrefill(msg.prefill || {});
+                }
+                if (window._resetSubmitHoldBtn) window._resetSubmitHoldBtn();
+                applyDescReadOnlyMode(Boolean(msg.readOnly));
+                setTimeout(postHeightToDescParent, 80);
+            } else if (msg.type === 'DESC_BORELOG_SAVE_RESULT') {
+                if (msg.ok) {
+                    if (window._markSubmitHoldDone) window._markSubmitHoldDone('Saved & Synced');
+                    showToast(msg.message || ' ✔ Borelog saved to RHD DESC and synchronized with Webmap!', false, 6000);
+                    setTimeout(() => {
+                        if (window._resetSubmitHoldBtn) window._resetSubmitHoldBtn();
+                    }, 2200);
+                } else {
+                    if (window._resetSubmitHoldBtn) window._resetSubmitHoldBtn('Save failed — hold 3s to retry');
+                    showToast(`<strong> ✘ Save Failed:</strong><br>${msg.error || 'Unknown error'}`, true, 12000);
+                }
+                setTimeout(postHeightToDescParent, 80);
+            }
+        });
+
+        const container = document.querySelector('.container');
+        if (container && typeof ResizeObserver !== 'undefined') {
+            const ro = new ResizeObserver(() => postHeightToDescParent());
+            ro.observe(container);
+        }
+        window.addEventListener('resize', postHeightToDescParent);
+
+        if (window.parent && window.parent !== window) {
+            window.parent.postMessage({ type: 'DESC_BORELOG_READY' }, '*');
+        }
+        setTimeout(postHeightToDescParent, 120);
+        return;
+    }
+
     const viewStaged = urlParams.get('view_staged');
     if (viewStaged) {
         try {
@@ -810,11 +1117,13 @@ window.addEventListener('DOMContentLoaded', async () => {
 
                 // Disable submit button in view mode
                 const submitBtn = document.getElementById('submit-btn');
+                const holdStatus = document.getElementById('submit-hold-status');
                 if (submitBtn) {
                     submitBtn.disabled = true;
-                    submitBtn.textContent = "View Mode (Read Only)";
+                    setSubmitButtonLabel("View Mode (Read Only)");
                     submitBtn.style.opacity = "0.5";
                 }
+                if (holdStatus) holdStatus.style.display = 'none';
             } else {
                 showToast("Failed to load requested borelog.", true);
             }

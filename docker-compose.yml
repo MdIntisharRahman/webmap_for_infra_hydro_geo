@@ -39,6 +39,7 @@ services:
       SDE_BDD3_PASSWORD: ${SDE_BDD3_PASSWORD:-sde_bdd3_rhd_bridge_2026}
       DESC_BASE_URL: ${DESC_BASE_URL:-${ADDS_BASE_URL:-https://acqform.rhdbridge.com}}
       ADDS_BASE_URL: ${DESC_BASE_URL:-${ADDS_BASE_URL:-https://acqform.rhdbridge.com}}
+      DESC_WEBMAP_SHARED_SECRET: ${DESC_WEBMAP_SHARED_SECRET:-rhd-desc-webmap-borelog-sync-2026}
     volumes:
       - ./Maps:/app/Maps
     depends_on:
