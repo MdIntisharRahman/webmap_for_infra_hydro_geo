@@ -607,7 +607,8 @@ async def get_layer_data(
     if is_cacheable and table_name in STATIC_LAYER_CACHE:
         cached_bytes, cached_etag = STATIC_LAYER_CACHE[table_name]
         cache_headers = {"ETag": cached_etag, "Cache-Control": "public, max-age=3600"}
-        if request.headers.get("if-none-match") == cached_etag:
+        inm = (request.headers.get("if-none-match") or "").strip()
+        if inm and (inm == cached_etag or inm.removeprefix("W/") == cached_etag.removeprefix("W/")):
             return Response(status_code=304, headers=cache_headers)
         return Response(content=cached_bytes, media_type="application/json", headers=cache_headers)
 
@@ -659,7 +660,8 @@ async def get_layer_data(
         etag = f'"{hashlib.md5(payload_bytes).hexdigest()}"'
         STATIC_LAYER_CACHE[table_name] = (payload_bytes, etag)
         cache_headers = {"ETag": etag, "Cache-Control": "public, max-age=3600"}
-        if request.headers.get("if-none-match") == etag:
+        inm = (request.headers.get("if-none-match") or "").strip()
+        if inm and (inm == etag or inm.removeprefix("W/") == etag.removeprefix("W/")):
             return Response(status_code=304, headers=cache_headers)
         return Response(content=payload_bytes, media_type="application/json", headers=cache_headers)
 

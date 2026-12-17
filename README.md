@@ -17,31 +17,32 @@ The platform visualizes national road networks, hydrographic contours, geologica
 
 The application comprises three tightly integrated containers deployed via Docker Compose:
 
-1. **Frontend (Client)**: A purely static Single Page Application (HTML, CSS, Vanilla JS) powered by Leaflet.js, engineered for offline autonomy, zero external CDN dependencies, and hardware-accelerated 60 FPS glassmorphic rendering.
-2. **Backend (API)**: A Python FastAPI asynchronous server (`backend/main.py`) that handles dynamic layer discovery, Inverse Distance Weighting (IDW) water-level estimations, PostGIS SQL queries, and secure proxying to the **RHD DESC** structural exchange server.
-3. **Database (Geospatial Store)**: PostgreSQL with PostGIS extension (`postgis/postgis:15-3.4`) natively storing vector features, spatial indices, and running server-side `ST_AsGeoJSON` serialization.
+1. **Frontend (Client)**: A purely static Single Page Application (HTML, CSS, Vanilla JS) powered by Leaflet.js with **per-pane Canvas vector rendering**, delegated layer events, lazy-loaded borelog/XLSX modules, offline fonts/assets, zero external CDN dependencies, and drag-optimized glassmorphism.
+2. **Backend (API)**: A Python 3.14 FastAPI asynchronous server (`backend/main.py`) with `mtime`-cached manifest parsing, pre-serialized GeoJSON caching (`ETag` / `304` + `Cache-Control`), PostGIS + local GeoJSON disk fallbacks, Inverse Distance Weighting (IDW) water-level estimations, and non-blocking (`asyncio.to_thread`) proxying to the **RHD DESC** (`acqform`) exchange server.
+3. **Database (Geospatial Store)**: PostgreSQL with PostGIS extension (`postgis/postgis:15-3.4`) natively storing vector features, spatial indices, and running server-side `ST_SimplifyPreserveTopology` / `ST_AsGeoJSON` serialization.
+4. **Reverse Proxy (Nginx Alpine)**: Serves static frontend assets with **Gzip compression** (62–93% wire reduction on GeoJSON payloads), long-lived immutable resource caching (`/resources/`), and reverse proxying for `/api/`, `/maps/`, `/tiles/`, and `/borelogs/`.
 
 ---
 
 ## 🌟 Key Features & Functional Modules
 
-### 1. RHD DESC Demands Coordination Subsystem
-Integrated directly with the [RHD DESC Platform](https://acqform.rhdbridge.com) (`/api/exchange/webmap/...`), providing visual geospatial tracking for bridge and culvert acquisition demands:
-- **Demands Tab**: Dynamically activated upon verified authentication.
-- **9 Specialized Spatial Layers**: Three discrete stages across all three central Bridge Design Divisions:
-  - `Demand (Design Division-1 / 2 / 3)`: Deep Navy (`#112047`) — Unaccepted field acquisition dossiers awaiting structural intake.
-  - `Processing (Design Division-1 / 2 / 3)`: Denim Blue (`#1c508c`) — Accepted demands actively undergoing hydraulic computation, drafting, and vetting.
+### 1. RHD DESC (`acqform`) Realtime Demands Coordination Subsystem
+Integrated directly with the [RHD DESC Platform](https://acqform.rhdbridge.com) (`/api/exchange/webmap/...`) across local dev (`127.0.0.1:8787`), Docker bridge (`rhd-acqform:8787`), and production origins, providing live geospatial tracking for bridge and culvert acquisition demands:
+- **Demands Tab**: Dynamically activated upon verified authentication (never cached statically, so status and location updates in RHD DESC reflect immediately).
+- **9 Specialized Spatial Layers**: Three discrete workflow stages across all three central Bridge Design Divisions:
+  - `Demand (Design Division-1 / 2 / 3)`: Deep Navy (`#112047`) — Newly initialized field acquisition dossiers awaiting structural intake.
+  - `Processing (Design Division-1 / 2 / 3)`: Denim Blue (`#1c508c`) — Accepted demands undergoing hydraulic computation, modeling, and vetting.
   - `Delivered (Design Division-1 / 2 / 3)`: Steel Blue (`#3699c2`) — Fully endorsed and approved design packages dispatched back to the field.
-- **Embedded Dossier Preview (`demand-preview-modal`)**: Clicking any demand feature opens an interactive glassmorphic modal embedding a live dossier with real-time status badges, attachments summary, and a direct button to open the official record in RHD DESC.
+- **Deep-Link Navigation & Tracking Code Lookup**: Opening Webmap with `?code=<TRACKING_CODE>&lat=<LAT>&lng=<LNG>` automatically prompts sign-in if needed, resolves the target layer via `/api/demands/lookup/{code}`, switches to the **Demands** tab, enables the layer, flies to the structure, and locks its tooltip with tracking code badge (`#tooltip-ref`).
+- **Proxied Dossier Preview (`/api/demands/preview/{acq_type}/{item_id}`)**: Clicking **Preview Demand Dossier** renders an embedded live HTML dossier inside the modal iframe with origin-normalized deep links back into the live RHD DESC workspace.
 
-### 2. Sneaky Webmaster & Bridge Design Division Authentication
-- **Sneaky Trigger**: The Webmaster login button is hidden from public view. Double-clicking the official RHD logo in the header opens a credential prompt.
-- **Role-Based Access Control (RBAC)**:
-  - `Webmaster`: Super-admin privilege; unconstrained visibility across all 9 demand layers for all 3 Bridge Design Divisions simultaneously.
-  - `BDD_1`: Bridge Design Division 1 officer; scoped exclusively to Division 1 Demand, Processing, and Delivered layers.
-  - `BDD_2`: Bridge Design Division 2 officer; scoped exclusively to Division 2 Demand, Processing, and Delivered layers.
-  - `BDD_3`: Bridge Design Division 3 officer; scoped exclusively to Division 3 Demand, Processing, and Delivered layers.
-- **Header Status Pill**: Displays active role credentials (`Webmaster`, `BDD-1`, `BDD-2`, `BDD-3`) with a one-click session logout button.
+### 2. Unified RHD DESC & Webmaster SSO Authentication
+- **Sneaky Trigger**: The login button is hidden from public view. Double-clicking (or double-tapping) the official RHD logo in the header opens the credential modal.
+- **Unified Credential Verification (`/api/demands/auth`)**: Authenticates both built-in Webmap `.env` accounts (`webmaster`, `ee_bdd1..3`, `sde_bdd1..3`) and any active RHD DESC officer account via `/api/exchange/webmap/auth-verify`:
+  - `Webmaster` / `Supreme` / `BDC SE` / `BMW ACE`: Unconstrained national visibility across all 9 demand layers.
+  - `BDD-1 / BDD-2 / BDD-3` (`ee_bdd*`, `sde_bdd*`): Scoped exclusively to their vested Bridge Design Division's Demand, Processing, and Delivered layers.
+  - `Field Division / Circle / Zone Officers`: Automatically scoped to their vested BDD layers filtered by originating `field_division_id`, `field_circle_id`, or `field_zone_id`.
+- **Header Status Pill**: Displays active role/office credentials with a one-click session logout button.
 
 ### 3. 'Map from Legends' & Field Division Categorization
 - **Intelligent Division Classification**: Vector classification engine groups features by discrete category values (`classify_with` or inferred from `search_on`) rather than color alone. For instance, demand layers display distinct legend entries for *Barishal*, *Dhaka*, *Gazipur*, *Cumilla*, etc.
@@ -88,8 +89,15 @@ Client-side fuzzy and structured search capable of parsing thousands of GeoJSON 
 - **Crosshair Target Acquisition Tool**: One-click visual crosshair (`#target-btn`) for interactive point estimation anywhere in Bangladesh.
 
 ### 8. Geotechnical Borelog Subsystem
-- **Strata Visualization**: Custom Vanilla JS DOM engine rendering in-situ soil strata, groundwater table, and SPT $N$-value profiles.
+- **On-Demand Strata Visualization**: `BorelogVisualizer.js` (168 KB) and the Excel export engine (`exceljs.min.js` + `MultiTab_XLSX_Export_Engine.js`, ~968 KB) are **lazy-loaded on demand** via `loadScriptOnce()` only when a user opens a borelog or clicks **Export XLSX**, keeping initial page boot fast.
 - **Physical GeoJSON Synchronization**: Automatic real-time persistence to `Maps/awaiting_borelogs.geojson` and `Maps/appended_borelogs.geojson`.
+
+### 9. Performance & Resilience Architecture
+- **Per-Pane Leaflet Canvas Rendering**: Every vector layer renders on a dedicated `L.canvas({ pane, padding: 0.5, tolerance: 5 })` canvas, replacing 10,000+ SVG DOM nodes (borelogs, culverts, bridges, roads, rivers) with one `<canvas>` per pane while preserving exact layer z-index stacking and zero-offset 5s crimson POI halo pulsing (`startCanvasHaloPulse`).
+- **Delegated Events & `rAF` Tooltips**: Single shared `geoLayer.on(...)` listener per layer (eliminating per-feature closure allocation) paired with `requestAnimationFrame`-throttled hover positioning (`scheduleTooltipPosition`).
+- **GPU-Friendly Glassmorphism**: Live `backdrop-filter` is omitted from moving hover tooltips/toasts and paused automatically (`body.map-moving`) during active map pan/zoom drags.
+- **Multi-Layer Caching & Gzip**: Nginx compresses API & static payloads (`gzip_comp_level 5`), FastAPI caches `Maps/map_list.md` by file `mtime` (`load_base_layers`) and pre-serialized static GeoJSON responses with `ETag` (`304 Not Modified`, including Nginx `W/` weak ETags) + `Cache-Control: public, max-age=3600`, and automatically invalidates caches on `/api/maps/update`.
+- **Local/Online Vector Resilience**: `/api/layers/{table_name}` falls back cleanly to `Maps/*.geojson` on disk if PostGIS is unavailable locally, backed by a secondary `/maps/{filename}` fallback in `frontend/app.js` for non-demand static layers.
 
 ---
 
@@ -132,18 +140,24 @@ DATABASE_URL=postgresql://postgres:your_secure_password@db:5432/webmap
 HTTP_PORT=8002
 FORCE_REIMPORT=0
 
-# --- Authentication (Webmaster & BDD Officers) --------------------------------
+# --- Authentication (Webmaster & Unified RHD DESC BDD Officers) ---------------
 WEBMASTER_USERNAME=webmaster_username_now
 WEBMASTER_PASSWORD=webmaster_password_now
 
-BDD1_USERNAME=bdd_1
-BDD1_PASSWORD=bdd1_rhd_bridge_2026
+EE_BDD1_USERNAME=ee_bdd1
+EE_BDD1_PASSWORD=ee_bdd1_rhd_bridge_2026
+SDE_BDD1_USERNAME=sde_bdd1
+SDE_BDD1_PASSWORD=sde_bdd1_rhd_bridge_2026
 
-BDD2_USERNAME=bdd_2
-BDD2_PASSWORD=bdd2_rhd_bridge_2026
+EE_BDD2_USERNAME=ee_bdd2
+EE_BDD2_PASSWORD=bdd2_rhd_bridge_2026
+SDE_BDD2_USERNAME=sde_bdd2
+SDE_BDD2_PASSWORD=sde_bdd2_rhd_bridge_2026
 
-BDD3_USERNAME=bdd_3
-BDD3_PASSWORD=bdd3_rhd_bridge_2026
+EE_BDD3_USERNAME=ee_bdd3
+EE_BDD3_PASSWORD=bdd3_rhd_bridge_2026
+SDE_BDD3_USERNAME=sde_bdd3
+SDE_BDD3_PASSWORD=sde_bdd3_rhd_bridge_2026
 
 # --- RHD DESC Interoperability ------------------------------------------------
 DESC_BASE_URL=https://acqform.rhdbridge.com

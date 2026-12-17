@@ -3,7 +3,7 @@
 
 > **Institutional Scope**: Roads and Highways Department (RHD), Ministry of Road Transport and Bridges, Government of the People's Republic of Bangladesh.  
 > **System Purpose**: Interactive national GIS visualization, geotechnical borehole strata modeling, Point Data hydraulic estimation (SHWL/SLWL), multi-source basemap compositing, and dynamic RHD DESC structural demand spatial coordination.  
-> **Codebase Graph Index**: 2,122 Nodes • 11,016 Edges (Synchronized via `codebase-memory-mcp`)  
+> **Codebase Graph Index**: 2,124 Nodes • 11,006 Edges (Synchronized via `codebase-memory-mcp`)  
 > **Index Timestamp**: 2026-12-17
 
 ---
@@ -12,11 +12,11 @@
 
 | Layer | Technology | Key Libraries / Modules |
 | :--- | :--- | :--- |
-| **Frontend UI** | HTML5, CSS3, Vanilla JavaScript | Leaflet.js 1.9.4, GeoRaster, Hardware-Accelerated Glassmorphic CSS |
-| **Backend API** | Python 3.12+ / FastAPI | Uvicorn, SQLAlchemy (Async), GeoPandas, GeoAlchemy2, Rasterio, Shapely |
-| **Database** | PostgreSQL 15+ with PostGIS 3.4 | PostGIS native spatial functions (`ST_AsGeoJSON`, `ST_DWithin`, KNN `<->`) |
-| **Web Server** | Nginx Alpine (Frontend container) | Static file caching, reverse proxy routing for `/api/` and `/maps/` |
-| **Interoperability** | RHD DESC Integration | Dynamic REST GeoJSON proxying, iframe preview dossiers, RBAC headers |
+| **Frontend UI** | HTML5, CSS3, Vanilla JavaScript | Leaflet.js 1.9.4 (Per-Pane Canvas), Lazy-Loaded BorelogVisualizer & ExcelJS, Drag-Optimized Glassmorphic CSS |
+| **Backend API** | Python 3.14 / FastAPI | Uvicorn, SQLAlchemy (Async), GeoPandas, Rasterio, `mtime` + Pre-Serialized GeoJSON ETag Cache, Non-Blocking DESC Proxy |
+| **Database** | PostgreSQL 15+ with PostGIS 3.4 | PostGIS native spatial functions (`ST_SimplifyPreserveTopology`, `ST_AsGeoJSON`, `ST_DWithin`, KNN `<->`) + Disk GeoJSON Fallback |
+| **Web Server** | Nginx Alpine (Frontend container) | Gzip compression (62–93% GeoJSON reduction), 30-day `/resources/` cache, reverse proxy for `/api/` & `/maps/` |
+| **Interoperability** | RHD DESC (`acqform`) Integration | Live GeoJSON proxying, unified officer SSO (`/api/demands/auth`), `?code=` deep-linking, proxied HTML preview dossiers |
 
 ---
 
@@ -57,10 +57,14 @@ d:\System 47\Webmap/
 
 ## 3. Subsystem Architecture
 
-### A. RHD DESC Demands Interoperability
-- **Header Decoupling**: Sneaky login via double-click on `#header-rhd-logo` prompts for basic auth credentials.
-- **Dynamic Proxying (`/api/layers/{table_name}`)**: When a demand layer (`demand_bdd_{1|2|3}_{demand|processing|delivered}`) is requested, `backend/main.py` checks role clearance and proxies the GeoJSON directly from `https://acqform.rhdbridge.com/api/exchange/webmap/geojson/{table_name}`.
-- **Preview Dossier (`demand-preview-modal`)**: Renders embedded HTML preview with deep-link button opening the live record in RHD DESC.
+### A. RHD DESC (`acqform`) Demands Interoperability
+- **Unified SSO & Header Decoupling**: Sneaky login via double-click on `#rhd-header-logo` verifies static `.env` accounts (`webmaster`, `ee_bdd1..3`, `sde_bdd1..3`) or live RHD DESC officers via `/api/exchange/webmap/auth-verify` (non-blocking `asyncio.to_thread`).
+- **Dynamic Proxying (`/api/layers/demand_bdd_*`)**: Enforces BDD and territorial (`field_division_id` / `field_circle_id` / `field_zone_id`) scoping, proxies live GeoJSON from RHD DESC (`127.0.0.1:8787`, `rhd-acqform:8787`, or `https://acqform.rhdbridge.com`), and normalizes `desc_dossier_url` to match the incoming host origin.
+- **Deep-Linking & Preview Dossier**: `?code=...&lat=...&lng=...` resolves via `/api/demands/lookup/{code}`, enables the target demand layer, flies to the feature, and locks its tooltip; `/api/demands/preview/{acq_type}/{item_id}` proxies interactive HTML dossier previews cleanly.
+
+### E. Performance & Resilience Engine (Tier 1 + Tier 2)
+- **Backend & Nginx**: `load_base_layers()` (`mtime`-cached `map_list.md` parser decoupled from FastAPI `Header`), `STATIC_LAYER_CACHE` (compact pre-serialized JSON + strong/weak `ETag` `304 Not Modified` + `Cache-Control: public, max-age=3600`, invalidated on `/api/maps/update`), PostGIS → `Maps/*.geojson` disk fallback, and Nginx `gzip` + 30-day `/resources/` cache.
+- **Frontend**: Per-pane `L.canvas({ pane, padding: 0.5, tolerance: 5 })` vector rendering, zero-offset Canvas POI halo pulse (`startCanvasHaloPulse`), single delegated `geoLayer.on(...)` listeners + `rAF`-throttled tooltip positioning, drag-paused GPU `backdrop-filter` (`body.map-moving`), and lazy-loaded `BorelogVisualizer.js` + `exceljs.min.js` + `MultiTab_XLSX_Export_Engine.js`.
 
 ### B. 'Map from Legends' & Classification Engine
 - **Field-Driven Categorization**: When `classify_with` is defined (e.g. `field_division`), features are bucketed by category values rather than color, creating individual chips in the sub-legend and side panel.
