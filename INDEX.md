@@ -3,8 +3,8 @@
 
 > **Institutional Scope**: Roads and Highways Department (RHD), Ministry of Road Transport and Bridges, Government of the People's Republic of Bangladesh.  
 > **System Purpose**: Interactive national GIS visualization, geotechnical borehole strata modeling, Point Data hydraulic estimation (SHWL/SLWL), multi-source basemap compositing, and dynamic RHD DESC structural demand spatial coordination.  
-> **Codebase Graph Index**: 2,102 Nodes • 10,957 Edges (Synchronized via `codebase-memory-mcp`)  
-> **Index Timestamp**: 2026-11-20
+> **Codebase Graph Index**: 2,122 Nodes • 11,016 Edges (Synchronized via `codebase-memory-mcp`)  
+> **Index Timestamp**: 2026-12-17
 
 ---
 

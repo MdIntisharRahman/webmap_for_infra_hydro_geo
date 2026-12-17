@@ -42,6 +42,168 @@ map.getPane('baseTilePanePrimary').style.zIndex = '200';
 map.createPane('baseTilePaneSecondary');
 map.getPane('baseTilePaneSecondary').style.zIndex = '201';
 
+// ============================================================================
+// PERFORMANCE ENGINE: PER-PANE CANVAS RENDERERS, MAP-MOVING GUARD & LAZY LOADER
+// ============================================================================
+
+window._paneCanvasRenderers = {};
+function getPaneCanvasRenderer(paneName) {
+    if (!window._paneCanvasRenderers[paneName]) {
+        window._paneCanvasRenderers[paneName] = L.canvas({
+            pane: paneName,
+            padding: 0.5,
+            tolerance: 5
+        });
+    }
+    return window._paneCanvasRenderers[paneName];
+}
+
+// Pause GPU backdrop-filter recompositing while actively panning or zooming
+let _mapMoveIdleTimer = null;
+map.on('movestart zoomstart', () => {
+    if (_mapMoveIdleTimer) {
+        clearTimeout(_mapMoveIdleTimer);
+        _mapMoveIdleTimer = null;
+    }
+    document.body.classList.add('map-moving');
+});
+map.on('moveend zoomend', () => {
+    if (_mapMoveIdleTimer) clearTimeout(_mapMoveIdleTimer);
+    _mapMoveIdleTimer = setTimeout(() => {
+        document.body.classList.remove('map-moving');
+        _mapMoveIdleTimer = null;
+    }, 80);
+});
+
+// On-demand script loader (keeps ~1.13 MB of borelog/XLSX libraries off initial boot)
+window._loadedScripts = {};
+window.loadScriptOnce = function(src) {
+    if (window._loadedScripts[src]) return window._loadedScripts[src];
+    window._loadedScripts[src] = new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = src;
+        script.async = true;
+        script.onload = () => resolve(true);
+        script.onerror = (err) => {
+            delete window._loadedScripts[src];
+            reject(err);
+        };
+        document.head.appendChild(script);
+    });
+    return window._loadedScripts[src];
+};
+
+window.ensureBorelogVisualizerLoaded = function() {
+    if (typeof window.renderBorelogChart === 'function') return Promise.resolve(true);
+    return window.loadScriptOnce('resources/BorelogVisualizer.js?v=17');
+};
+
+window.ensureXlsxExportLoaded = async function() {
+    if (typeof window.ExcelJS === 'undefined') {
+        await window.loadScriptOnce('resources/exceljs.min.js');
+    }
+    if (typeof window.exportBorelogToXLSX !== 'function') {
+        await window.loadScriptOnce('resources/MultiTab_XLSX_Export_Engine.js?v=18');
+    }
+    return true;
+};
+
+// Shared rAF-throttled tooltip positioning & feature tooltip builder (eliminates per-feature closures)
+let _tooltipRafId = null;
+let _tooltipNextX = 0;
+let _tooltipNextY = 0;
+function scheduleTooltipPosition(pageX, pageY) {
+    _tooltipNextX = pageX + 15;
+    _tooltipNextY = pageY + 15;
+    if (_tooltipRafId !== null) return;
+    _tooltipRafId = requestAnimationFrame(() => {
+        _tooltipRafId = null;
+        const tooltip = document.getElementById("tooltip");
+        if (tooltip && !window.featureTooltipLocked) {
+            tooltip.style.transform = `translate3d(${_tooltipNextX}px, ${_tooltipNextY}px, 0)`;
+        }
+    });
+}
+
+function populateFeatureTooltip(feature, layerInfo) {
+    const props = (feature && feature.properties) || {};
+    let headerValue = " ";
+    let displayKeys = null;
+
+    if (props.keys) {
+        let parsedKeys = [];
+        try {
+            let keysStr = props.keys;
+            if (typeof keysStr === "string") {
+                let regex = /\[(.*?)\]/g;
+                let match;
+                while ((match = regex.exec(keysStr)) !== null) {
+                    let content = match[1].trim();
+                    let splitIndex = -1;
+                    let configEnd = content.lastIndexOf('=>)');
+                    if (configEnd !== -1) {
+                        splitIndex = content.indexOf(',', configEnd);
+                    } else {
+                        splitIndex = content.indexOf(',');
+                    }
+                    if (splitIndex !== -1) {
+                        let keyPart = content.substring(0, splitIndex).trim();
+                        let label = content.substring(splitIndex + 1).trim();
+                        parsedKeys.push([keyPart, label]);
+                    }
+                }
+            } else {
+                parsedKeys = keysStr;
+            }
+        } catch (err) { }
+        if (parsedKeys && parsedKeys.length > 0) {
+            let hasNameInKeys = false;
+            for (let k = 0; k < parsedKeys.length; k++) {
+                const fieldName = parsedKeys[k][0].toLowerCase();
+                if (["name", "title", "road_name", "river_name", "locality", "borelog_name"].includes(fieldName)) {
+                    hasNameInKeys = true;
+                    break;
+                }
+            }
+
+            if (hasNameInKeys) {
+                let hVal = props[parsedKeys[0][0]];
+                headerValue = hVal !== undefined && hVal !== null && hVal !== "" ? hVal : " ";
+                displayKeys = parsedKeys.slice(1);
+            } else if (props.Name || props.name || props.borelog_name || props.road_name || props.river_name || props.locality) {
+                headerValue = props.Name || props.name || props.borelog_name || props.road_name || props.river_name || props.locality;
+                displayKeys = parsedKeys;
+            } else {
+                let hVal = props[parsedKeys[0][0]];
+                headerValue = hVal !== undefined && hVal !== null && hVal !== "" ? hVal : " ";
+                displayKeys = parsedKeys.slice(1);
+            }
+        }
+    } else {
+        headerValue = props.contour !== undefined && props.contour !== null ? `Contour: ${props.contour} m` : props.name || props.borelog_name || props.road_name || props.river_name || props.locality || " ";
+    }
+
+    const tooltipName = document.getElementById("tooltip-name");
+    const tooltipLayer = document.getElementById("tooltip-layer");
+    const tooltipRef = document.getElementById("tooltip-ref");
+    const tooltip = document.getElementById("tooltip");
+    if (tooltipName) tooltipName.textContent = headerValue;
+    if (tooltipLayer) tooltipLayer.textContent = layerInfo.name;
+    if (tooltipRef) {
+        if ((layerInfo.tab === "Demands" || props.acquisition_type) && props.code) {
+            tooltipRef.textContent = props.code;
+            tooltipRef.style.display = "inline-flex";
+        } else {
+            tooltipRef.style.display = "none";
+        }
+    }
+    renderTooltipProps(props, displayKeys, layerInfo);
+    if (tooltip) {
+        tooltip.classList.remove("hidden");
+        tooltip.classList.add("visible");
+    }
+}
+
 
 // ============================================================================
 // BASEMAP COMPOSITE MANAGER
@@ -1497,6 +1659,7 @@ async function fetchAndRenderLayers() {
                         }
                     } else {
                         let data = null;
+                        const isDemandTable = layerInfo.table && layerInfo.table.startsWith("demand_bdd_");
                         try {
                             const curAuth = window.adminCredentials || sessionStorage.getItem('adminCredentials');
                             const fetchHdr = curAuth ? { 'Authorization': 'Basic ' + curAuth } : {};
@@ -1506,6 +1669,18 @@ async function fetchAndRenderLayers() {
                             }
                         } catch (fetchErr) {
                             console.warn(`Direct API fetch failed for layer ${layerInfo.table}:`, fetchErr);
+                        }
+
+                        // Resilient Fallback: For non-demand static vector layers, fall back to GeoJSON in /maps/ if API fails or returns empty
+                        if (!isDemandTable && (!data || !data.features || data.features.length === 0 || data.detail) && layerInfo.filename && layerInfo.filename.toLowerCase().endsWith('.geojson')) {
+                            try {
+                                const fallbackRes = await fetch(`${STATIC_BASE_URL}/maps/${layerInfo.filename}`);
+                                if (fallbackRes.ok) {
+                                    data = await fallbackRes.json();
+                                }
+                            } catch (fbErr) {
+                                console.warn(`Fallback fetch failed for ${layerInfo.filename}:`, fbErr);
+                            }
                         }
 
                         if (!data) data = { type: "FeatureCollection", features: [] };
@@ -1689,13 +1864,18 @@ async function fetchAndRenderLayers() {
                             colorUI.innerHTML = `<div style="width: 1em; height: 1em; border-radius: 50%; background: ${singleColor}; flex-shrink:0;"></div>`;
                         }
 
+                        const paneCanvasRenderer = getPaneCanvasRenderer(paneName);
+
                         geoLayer = L.geoJSON(data, {
                             pane: paneName,
+                            renderer: paneCanvasRenderer,
                             pointToLayer: (feature, latlng) => {
                                 const isDemandLayer = (layerInfo.tab === "Demands") || (feature.properties && (feature.properties.acquisition_type || feature.properties.stage));
                                 if (isDemandLayer) {
                                     const ptColor = (feature.properties && (feature.properties.color || feature.properties.f_class_color)) || color;
                                     return L.circleMarker(latlng, {
+                                        pane: paneName,
+                                        renderer: paneCanvasRenderer,
                                         radius: 8,
                                         fillColor: ptColor,
                                         color: "#ffffff",
@@ -1704,7 +1884,11 @@ async function fetchAndRenderLayers() {
                                         fillOpacity: 0.94
                                     });
                                 }
-                                return L.circleMarker(latlng, getFeatureStyle(feature, color, layerInfo.transparency));
+                                return L.circleMarker(latlng, {
+                                    ...getFeatureStyle(feature, color, layerInfo.transparency),
+                                    pane: paneName,
+                                    renderer: paneCanvasRenderer
+                                });
                             },
                             filter: function (feature) {
                                 const name = (feature.properties.name || feature.properties.river_name || feature.properties.locality || "").toLowerCase();
@@ -1712,134 +1896,82 @@ async function fetchAndRenderLayers() {
                                 return true;
                             },
                             style: (feature) => getFeatureStyle(feature, color, layerInfo.transparency),
-                            onEachFeature: (feature, layer) => {
-                                const populateTooltip = (e) => {
-                                    const props = feature.properties;
+                        });
 
-
-
-                                    let headerValue = " ";
-                                    let displayKeys = null;
-                                    if (props.keys) {
-                                        let parsedKeys = [];
-                                        try {
-                                            let keysStr = props.keys;
-                                            if (typeof keysStr === "string") {
-                                                let regex = /\[(.*?)\]/g;
-                                                let match;
-                                                while ((match = regex.exec(keysStr)) !== null) {
-                                                    let content = match[1].trim();
-                                                    let splitIndex = -1;
-                                                    let configEnd = content.lastIndexOf('=>)');
-                                                    if (configEnd !== -1) {
-                                                        splitIndex = content.indexOf(',', configEnd);
-                                                    } else {
-                                                        splitIndex = content.indexOf(',');
-                                                    }
-                                                    if (splitIndex !== -1) {
-                                                        let keyPart = content.substring(0, splitIndex).trim();
-                                                        let label = content.substring(splitIndex + 1).trim();
-                                                        parsedKeys.push([keyPart, label]);
-                                                    }
-                                                }
-                                            } else {
-                                                parsedKeys = keysStr;
-                                            }
-                                        } catch (err) { }
-                                        if (parsedKeys && parsedKeys.length > 0) {
-                                            let hasNameInKeys = false;
-                                            for (let i = 0; i < parsedKeys.length; i++) {
-                                                const fieldName = parsedKeys[i][0].toLowerCase();
-                                                if (["name", "title", "road_name", "river_name", "locality", "borelog_name"].includes(fieldName)) {
-                                                    hasNameInKeys = true;
-                                                    break;
-                                                }
-                                            }
-
-                                            if (hasNameInKeys) {
-                                                let hVal = props[parsedKeys[0][0]];
-                                                headerValue = hVal !== undefined && hVal !== null && hVal !== "" ? hVal : " ";
-                                                displayKeys = parsedKeys.slice(1);
-                                            } else if (props.Name || props.name || props.borelog_name || props.road_name || props.river_name || props.locality) {
-                                                headerValue = props.Name || props.name || props.borelog_name || props.road_name || props.river_name || props.locality;
-                                                displayKeys = parsedKeys;
-                                            } else {
-                                                let hVal = props[parsedKeys[0][0]];
-                                                headerValue = hVal !== undefined && hVal !== null && hVal !== "" ? hVal : " ";
-                                                displayKeys = parsedKeys.slice(1);
-                                            }
-                                        }
-                                    } else {
-                                        headerValue = props.contour !== undefined && props.contour !== null ? `Contour: ${props.contour} m` : props.name || props.borelog_name || props.road_name || props.river_name || props.locality || " ";
-                                    }
-                                    const tooltipName = document.getElementById("tooltip-name");
-                                    const tooltipLayer = document.getElementById("tooltip-layer");
-                                    const tooltipRef = document.getElementById("tooltip-ref");
-                                    const tooltip = document.getElementById("tooltip");
-                                    if (tooltipName) tooltipName.textContent = headerValue;
-                                    if (tooltipLayer) tooltipLayer.textContent = layerInfo.name;
-                                    if (tooltipRef) {
-                                        if ((layerInfo.tab === "Demands" || props.acquisition_type) && props.code) {
-                                            tooltipRef.textContent = props.code;
-                                            tooltipRef.style.display = "inline-flex";
-                                        } else {
-                                            tooltipRef.style.display = "none";
-                                        }
-                                    }
-                                    renderTooltipProps(props, displayKeys, layerInfo);
-                                    if (tooltip) {
-                                        tooltip.classList.remove("hidden");
-                                        tooltip.classList.add("visible");
-                                    }
-                                };
-                                layer.on({
-                                    click: (e) => {
-                                        const targetBtn = document.getElementById("target-btn");
-                                        if (targetBtn && targetBtn.classList.contains("active")) return;
-                                        L.DomEvent.stopPropagation(e);
-                                        if (window.activeFeatureLayer && window.activeFeatureLayer !== layer && window.activeFeatureLayer.resetStyleFunc) {
-                                            window.activeFeatureLayer.resetStyleFunc();
-                                        }
-                                        window.featureTooltipLocked = true;
-                                        window.activeFeatureLayer = layer;
-                                        window.lockedLatLng = e.latlng;
-                                        layer.resetStyleFunc = () => geoLayer.resetStyle(layer);
-                                        layer.setStyle(getHighlightStyle(feature, color, layerInfo.transparency));
-                                        layer.bringToFront();
-                                        populateTooltip(e);
-                                        const tooltip = document.getElementById("tooltip");
-                                        if (tooltip) tooltip.style.transform = `translate3d(${e.originalEvent.pageX + 15}px, ${e.originalEvent.pageY + 15}px, 0)`;
-                                    },
-                                    mouseover: (e) => {
-                                        if (window.featureTooltipLocked || window.isOverPanel) return;
-                                        if (window.tooltipHideTimeout) clearTimeout(window.tooltipHideTimeout);
-                                        layer.setStyle(getHighlightStyle(feature, color, layerInfo.transparency));
-                                        layer.bringToFront();
-                                        window.activeFeatureLayer = layer;
-                                        layer.resetStyleFunc = () => geoLayer.resetStyle(layer);
-                                        populateTooltip(e);
-                                    },
-                                    mouseout: (e) => {
-                                        if (window.featureTooltipLocked || window.isOverPanel) return;
-                                        geoLayer.resetStyle(layer);
-                                        window.tooltipHideTimeout = setTimeout(() => {
-                                            if (!window.featureTooltipLocked) {
-                                                const tooltip = document.getElementById("tooltip");
-                                                if (tooltip) {
-                                                    tooltip.classList.remove("visible");
-                                                    tooltip.classList.add("hidden");
-                                                    tooltip.style.transform = "translate3d(-9999px, -9999px, 0)";
-                                                }
-                                                window.activeFeatureLayer = null;
-                                            }
-                                        }, 250);
-                                    },
-                                    mousemove: (e) => {
-                                        if (window.featureTooltipLocked || window.isOverPanel) return;
-                                        const tooltip = document.getElementById("tooltip");
-                                        if (tooltip) tooltip.style.transform = `translate3d(${e.originalEvent.pageX + 15}px, ${e.originalEvent.pageY + 15}px, 0)`;
-                                    },
+                        // Single delegated listener per layer (replaces thousands of per-feature closures)
+                        const resetOrPreserveHighlight = (targetLayer) => {
+                            if (targetLayer._searchHighlighted) {
+                                const isPt = Boolean(targetLayer.getLatLng && !targetLayer.getBounds);
+                                const origW = (targetLayer._searchOriginalStyle && typeof targetLayer._searchOriginalStyle.weight === 'number')
+                                    ? targetLayer._searchOriginalStyle.weight
+                                    : (isPt ? 0.5 : 1.5);
+                                targetLayer.setStyle({
+                                    ...targetLayer._searchOriginalStyle,
+                                    color: '#dc143c',
+                                    weight: isPt ? Math.max(origW * 2, 2.0) : Math.max(origW * 2, 2.5),
+                                    opacity: 0.95
                                 });
+                            } else {
+                                geoLayer.resetStyle(targetLayer);
+                            }
+                        };
+
+                        geoLayer.on({
+                            click: (e) => {
+                                const layer = e.layer;
+                                if (!layer || !layer.feature) return;
+                                const targetBtn = document.getElementById("target-btn");
+                                if (targetBtn && targetBtn.classList.contains("active")) return;
+                                L.DomEvent.stopPropagation(e);
+                                if (window.activeFeatureLayer && window.activeFeatureLayer !== layer && window.activeFeatureLayer.resetStyleFunc) {
+                                    window.activeFeatureLayer.resetStyleFunc();
+                                }
+                                window.featureTooltipLocked = true;
+                                window.activeFeatureLayer = layer;
+                                window.lockedLatLng = e.latlng;
+                                layer.resetStyleFunc = () => resetOrPreserveHighlight(layer);
+                                layer.setStyle(getHighlightStyle(layer.feature, color, layerInfo.transparency));
+                                layer.bringToFront();
+                                populateFeatureTooltip(layer.feature, layerInfo);
+                                const tooltip = document.getElementById("tooltip");
+                                if (tooltip && e.originalEvent) {
+                                    tooltip.style.transform = `translate3d(${e.originalEvent.pageX + 15}px, ${e.originalEvent.pageY + 15}px, 0)`;
+                                }
+                            },
+                            mouseover: (e) => {
+                                const layer = e.layer;
+                                if (!layer || !layer.feature) return;
+                                if (window.featureTooltipLocked || window.isOverPanel) return;
+                                if (window.tooltipHideTimeout) clearTimeout(window.tooltipHideTimeout);
+                                if (window.activeFeatureLayer && window.activeFeatureLayer !== layer && window.activeFeatureLayer.resetStyleFunc) {
+                                    window.activeFeatureLayer.resetStyleFunc();
+                                }
+                                layer.setStyle(getHighlightStyle(layer.feature, color, layerInfo.transparency));
+                                layer.bringToFront();
+                                window.activeFeatureLayer = layer;
+                                layer.resetStyleFunc = () => resetOrPreserveHighlight(layer);
+                                populateFeatureTooltip(layer.feature, layerInfo);
+                            },
+                            mouseout: (e) => {
+                                const layer = e.layer;
+                                if (!layer) return;
+                                if (window.featureTooltipLocked || window.isOverPanel) return;
+                                resetOrPreserveHighlight(layer);
+                                window.tooltipHideTimeout = setTimeout(() => {
+                                    if (!window.featureTooltipLocked) {
+                                        const tooltip = document.getElementById("tooltip");
+                                        if (tooltip) {
+                                            tooltip.classList.remove("visible");
+                                            tooltip.classList.add("hidden");
+                                            tooltip.style.transform = "translate3d(-9999px, -9999px, 0)";
+                                        }
+                                        window.activeFeatureLayer = null;
+                                    }
+                                }, 250);
+                            },
+                            mousemove: (e) => {
+                                if (window.featureTooltipLocked || window.isOverPanel || !e.originalEvent) return;
+                                scheduleTooltipPosition(e.originalEvent.pageX, e.originalEvent.pageY);
                             },
                         });
                     }
@@ -2154,7 +2286,7 @@ window.focusDeepLinkedDemandPoint = async function() {
                                 pageX: mapRect.left + pt.x,
                                 pageY: mapRect.top + pt.y
                             }
-                        });
+                        }, true);
                     }, 1050);
                     return;
                 }
@@ -2483,7 +2615,10 @@ window.openBorelogVisualizer = async (f_file, options = {}) => {
             const isAwaiting = options && options.isAwaitingBorelog;
             fetchPath = isAwaiting ? `${API_BASE_URL.replace("/api", "")}/staged-borelogs/${f_file}` : `${API_BASE_URL.replace("/api", "")}/borelogs/${f_file}`;
         }
-        let res = await fetch(fetchPath);
+        const [res] = await Promise.all([
+            fetch(fetchPath),
+            window.ensureBorelogVisualizerLoaded()
+        ]);
 
         // Bulletproof Fallback: if we get a 404, try the other directory automatically!
         // if (!res.ok) {
@@ -2510,11 +2645,28 @@ window.openBorelogVisualizer = async (f_file, options = {}) => {
             }
         };
 
-        document.getElementById("export-xlsx-btn").onclick = () => {
-            if (window.exportBorelogToXLSX) {
-                window.exportBorelogToXLSX(data, uid);
-            } else {
+        document.getElementById("export-xlsx-btn").onclick = async (ev) => {
+            const btn = ev.currentTarget;
+            const prevLabel = btn ? btn.textContent : "Export XLSX";
+            try {
+                if (btn) {
+                    btn.disabled = true;
+                    btn.textContent = "Loading XLSX...";
+                }
+                await window.ensureXlsxExportLoaded();
+                if (window.exportBorelogToXLSX) {
+                    window.exportBorelogToXLSX(data, uid);
+                } else {
+                    alert("XLSX export engine could not load.");
+                }
+            } catch (err) {
+                console.error("Failed to lazy-load XLSX export engine:", err);
                 alert("XLSX export engine could not load.");
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.textContent = prevLabel;
+                }
             }
         };
 
@@ -3335,10 +3487,73 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     let currentHighlightedLayers = [];
+    let canvasHaloRafId = null;
+    let canvasHaloStartTs = 0;
+    let canvasHaloLastFrameTs = 0;
+
+    function stopCanvasHaloPulse() {
+        if (canvasHaloRafId !== null) {
+            cancelAnimationFrame(canvasHaloRafId);
+            canvasHaloRafId = null;
+        }
+    }
+
+    function startCanvasHaloPulse() {
+        stopCanvasHaloPulse();
+        const canvasTargets = currentHighlightedLayers.filter(l => !(l.getElement && l.getElement()));
+        if (canvasTargets.length === 0) return;
+
+        canvasHaloStartTs = performance.now();
+        canvasHaloLastFrameTs = 0;
+
+        const tick = (now) => {
+            if (!currentHighlightedLayers || currentHighlightedLayers.length === 0) {
+                canvasHaloRafId = null;
+                return;
+            }
+            // Pause redraws while tab is hidden or map is actively dragging; throttle to ~20fps
+            if (!document.hidden && !document.body.classList.contains('map-moving') && (now - canvasHaloLastFrameTs) >= 50) {
+                canvasHaloLastFrameTs = now;
+                // Smooth 5-second ease-in-out pulse matching .poi-halo-pulse (0 -> 1 -> 0)
+                const phase = ((now - canvasHaloStartTs) % 5000) / 5000;
+                const wave = 0.5 - 0.5 * Math.cos(phase * Math.PI * 2);
+
+                const ptWeight = 1.0 + wave * 2.0;        // 1px -> 3px
+                const ptOpacity = 0.33 + wave * 0.58;     // 0.33 -> 0.91
+                const pathOpacity = 0.95 - wave * 0.50;   // 0.95 -> 0.45
+
+                for (let idx = 0; idx < canvasTargets.length; idx++) {
+                    const layer = canvasTargets[idx];
+                    if (layer === window.activeFeatureLayer) continue;
+                    const isPoint = Boolean(layer.getLatLng && !layer.getBounds);
+                    if (isPoint) {
+                        layer.setStyle({
+                            color: '#dc143c',
+                            weight: ptWeight,
+                            opacity: ptOpacity
+                        });
+                    } else {
+                        const baseW = (layer._searchOriginalStyle && typeof layer._searchOriginalStyle.weight === 'number')
+                            ? layer._searchOriginalStyle.weight
+                            : 1.5;
+                        layer.setStyle({
+                            color: '#dc143c',
+                            weight: Math.max(baseW * 2, 2.5),
+                            opacity: pathOpacity
+                        });
+                    }
+                }
+            }
+            canvasHaloRafId = requestAnimationFrame(tick);
+        };
+        canvasHaloRafId = requestAnimationFrame(tick);
+    }
 
     function clearSearchHighlights(targetGeoLayer) {
+        stopCanvasHaloPulse();
         if (currentHighlightedLayers.length > 0) {
             currentHighlightedLayers.forEach(layer => {
+                delete layer._searchHighlighted;
                 if (layer._searchOriginalStyle) {
                     layer.setStyle(layer._searchOriginalStyle);
                     delete layer._searchOriginalStyle;
@@ -3360,6 +3575,7 @@ document.addEventListener("DOMContentLoaded", () => {
         currentHighlightedLayers = matchedLayers;
 
         matchedLayers.forEach(layer => {
+            layer._searchHighlighted = true;
             // Save original styles once
             if (!layer._searchOriginalStyle && layer.options) {
                 layer._searchOriginalStyle = {
@@ -3394,24 +3610,17 @@ document.addEventListener("DOMContentLoaded", () => {
                 });
             }
 
-            // Target the POI element itself directly (0px offset)
-            const attachHalo = (targetEl) => {
-                if (targetEl) targetEl.classList.add(className);
-            };
-
+            // Target the POI element directly if SVG; Canvas features pulse via startCanvasHaloPulse()
             const el = layer.getElement ? layer.getElement() : null;
             if (el) {
-                attachHalo(el);
-            } else {
-                requestAnimationFrame(() => {
-                    const deferredEl = layer.getElement ? layer.getElement() : null;
-                    attachHalo(deferredEl);
-                });
+                el.classList.add(className);
             }
         });
+
+        startCanvasHaloPulse();
     }
 
-    // Keep POI halo classes synced across zoom events
+    // Keep POI halo classes synced across zoom events (for any SVG layers)
     map.on('zoomend', () => {
         if (currentHighlightedLayers && currentHighlightedLayers.length > 0) {
             currentHighlightedLayers.forEach(layer => {
@@ -3433,6 +3642,7 @@ document.addEventListener("DOMContentLoaded", () => {
         if (geoLayer.allFeatureLayers) {
             geoLayer.clearLayers();
             geoLayer.allFeatureLayers.forEach(l => {
+                delete l._searchHighlighted;
                 if (l._searchOriginalStyle) {
                     l.setStyle(l._searchOriginalStyle);
                     delete l._searchOriginalStyle;

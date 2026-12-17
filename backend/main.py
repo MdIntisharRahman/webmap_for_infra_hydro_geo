@@ -1,10 +1,10 @@
 import asyncio
+import hashlib
 import json
 import os
 import string
 import random
 from datetime import datetime
-import json
 
 import re
 import base64
@@ -15,7 +15,7 @@ import rasterio
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Header
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -45,6 +45,7 @@ async def run_data_ingestion():
             
         await process.wait()
         print(f"Background data ingestion completed with code {process.returncode}")
+        invalidate_layer_caches()
     except Exception as e:
             print(f"Error during background data ingestion: {e}")
 
@@ -153,6 +154,10 @@ def fetch_from_desc(path: str, method: str = "GET", json_body: Optional[Dict[str
             last_err = e
             continue
     raise RuntimeError(f"Could not reach RHD DESC server ({path}): {last_err}")
+
+async def fetch_from_desc_async(path: str, method: str = "GET", json_body: Optional[Dict[str, Any]] = None, timeout: int = 8) -> Tuple[int, bytes, str]:
+    """Non-blocking wrapper around fetch_from_desc so FastAPI's asyncio event loop never stalls."""
+    return await asyncio.to_thread(fetch_from_desc, path, method, json_body, timeout)
 
 def load_auth_accounts() -> Dict[str, Dict[str, Any]]:
     """Loads authenticated accounts for Webmaster and Bridge Design Divisions 1, 2, and 3 (unified with RHD DESC)."""
@@ -283,7 +288,7 @@ def get_auth_user_from_header(auth_header: Optional[str]) -> Optional[Dict[str, 
       2. Active RHD DESC officer accounts via /api/exchange/webmap/auth-verify
          (Supreme, Webmaster, BDD EE/SDE, Circle/Zone leaders, and Field Division officers).
     """
-    if not auth_header or not auth_header.startswith("Basic "):
+    if not isinstance(auth_header, str) or not auth_header.startswith("Basic "):
         return None
     try:
         encoded = auth_header.split(" ", 1)[1].strip()
@@ -315,20 +320,34 @@ def get_auth_user_from_header(auth_header: Optional[str]) -> Optional[Dict[str, 
 
     return None
 
+async def get_auth_user_from_header_async(auth_header: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Non-blocking auth check (avoids blocking the event loop on remote DESC verification)."""
+    return await asyncio.to_thread(get_auth_user_from_header, auth_header)
+
 CACHED_LAYERS = None
+CACHED_LAYERS_MTIME: Optional[float] = None
+STATIC_LAYER_CACHE: Dict[str, Tuple[bytes, str]] = {}
+DYNAMIC_VECTOR_TABLES = {"awaiting_borelogs", "appended_borelogs"}
 
-@app.get("/api/layers")
-async def get_layers(authorization: Optional[str] = Header(None)):
-    global CACHED_LAYERS
-    # if CACHED_LAYERS is not None:
-    #     return CACHED_LAYERS
+def invalidate_layer_caches() -> None:
+    """Clears in-memory layer manifest and pre-serialized GeoJSON caches."""
+    global CACHED_LAYERS, CACHED_LAYERS_MTIME
+    CACHED_LAYERS = None
+    CACHED_LAYERS_MTIME = None
+    STATIC_LAYER_CACHE.clear()
 
+def load_base_layers() -> List[Dict[str, Any]]:
+    """Parses Maps/map_list.md into the base layer catalog (mtime-cached, no FastAPI Header dependencies)."""
+    global CACHED_LAYERS, CACHED_LAYERS_MTIME
     md_path = os.path.join(
         os.path.dirname(__file__),
         "..",
         "Maps",
         "map_list.md",
     )
+    current_mtime = os.path.getmtime(md_path) if os.path.exists(md_path) else None
+    if CACHED_LAYERS is not None and current_mtime == CACHED_LAYERS_MTIME:
+        return CACHED_LAYERS
     layers = []
     if os.path.exists(md_path):
         with open(md_path, "r", encoding="utf-8") as f:
@@ -370,6 +389,7 @@ async def get_layers(authorization: Optional[str] = Header(None)):
                 
                 filename = parts[0]
                 rendered_filename = None
+                color_map = []
                 
                 if layer_type.lower() == "raster":
                     maps_dir = os.path.join(os.path.dirname(__file__), "..", "Maps")
@@ -386,7 +406,6 @@ async def get_layers(authorization: Optional[str] = Header(None)):
                         
                     # Parse color map if exists
                     color_map_path = os.path.join(maps_dir, base_name + "-color_map.txt")
-                    color_map = []
                     if os.path.exists(color_map_path):
                         with open(color_map_path, "r", encoding="utf-8") as cmf:
                             lines_cm = cmf.readlines()
@@ -430,13 +449,19 @@ async def get_layers(authorization: Optional[str] = Header(None)):
                 })
     base_layers = list(layers)
     CACHED_LAYERS = base_layers
+    CACHED_LAYERS_MTIME = current_mtime
+    return base_layers
+
+@app.get("/api/layers")
+async def get_layers(authorization: Optional[str] = Header(None)):
+    base_layers = load_base_layers()
 
     # Check if caller is authenticated (Webmaster, BDD-1/2/3, or RHD DESC Field Division / Circle / Zone officer)
-    user = get_auth_user_from_header(authorization)
+    user = await get_auth_user_from_header_async(authorization)
     demand_layers = []
     if user:
         try:
-            status_code, body, _ = fetch_from_desc("/api/exchange/webmap/layers", timeout=6)
+            status_code, body, _ = await fetch_from_desc_async("/api/exchange/webmap/layers", timeout=6)
             if status_code == 200:
                 raw_dl = json.loads(body.decode("utf-8"))
                 if user.get("role") == "WEBMASTER":
@@ -458,7 +483,7 @@ async def get_about_us():
 
 @app.get("/api/demands/auth")
 async def verify_demands_auth(authorization: Optional[str] = Header(None)):
-    user = get_auth_user_from_header(authorization)
+    user = await get_auth_user_from_header_async(authorization)
     if not user:
         raise HTTPException(status_code=401, detail="Invalid credentials")
     return {
@@ -479,12 +504,12 @@ async def verify_demands_auth(authorization: Optional[str] = Header(None)):
 
 @app.get("/api/demands/lookup/{code}")
 async def lookup_demand_point(code: str, authorization: Optional[str] = Header(None)):
-    user = get_auth_user_from_header(authorization)
+    user = await get_auth_user_from_header_async(authorization)
     if not user:
         raise HTTPException(status_code=401, detail="Authentication required to locate Demands points")
     safe_code = re.sub(r"[^a-zA-Z0-9_\-]", "", code or "")
     try:
-        status_code, body, _ = fetch_from_desc(f"/api/exchange/webmap/lookup/{safe_code}", timeout=6)
+        status_code, body, _ = await fetch_from_desc_async(f"/api/exchange/webmap/lookup/{safe_code}", timeout=6)
         if status_code == 200:
             info = json.loads(body.decode("utf-8"))
             if user["role"] != "WEBMASTER" and user.get("bdd_division") and info.get("bdd_division") != user.get("bdd_division"):
@@ -516,7 +541,7 @@ async def proxy_demand_preview(acq_type: str, item_id: int, request: Request):
     try:
         import urllib.parse
         qs = urllib.parse.urlencode({"desc_base": public_desc})
-        status_code, body, _ = fetch_from_desc(f"/api/exchange/webmap/preview/{acq_type.lower()}/{item_id}?{qs}", timeout=8)
+        status_code, body, _ = await fetch_from_desc_async(f"/api/exchange/webmap/preview/{acq_type.lower()}/{item_id}?{qs}", timeout=8)
         if status_code == 200:
             return HTMLResponse(content=body.decode("utf-8"))
         raise HTTPException(status_code=status_code, detail="Demand preview not found")
@@ -537,7 +562,7 @@ async def get_layer_data(
         raise HTTPException(status_code=400, detail="Invalid table name")
 
     if table_name.startswith("demand_bdd_"):
-        user = get_auth_user_from_header(authorization)
+        user = await get_auth_user_from_header_async(authorization)
         if not user:
             raise HTTPException(status_code=401, detail="Authentication required for Demands layers")
         m = re.match(r"^demand_bdd_([123])_", table_name)
@@ -556,7 +581,7 @@ async def get_layer_data(
         qs = urllib.parse.urlencode(q_params)
         public_desc = resolve_public_desc_base(request)
         try:
-            status_code, body, _ = fetch_from_desc(f"/api/exchange/webmap/geojson/{table_name}?{qs}", timeout=10)
+            status_code, body, _ = await fetch_from_desc_async(f"/api/exchange/webmap/geojson/{table_name}?{qs}", timeout=10)
             if status_code == 200:
                 geojson_payload = json.loads(body.decode("utf-8"))
                 # Normalize browser deep-link URLs to match the incoming Webmap host origin
@@ -567,14 +592,24 @@ async def get_layer_data(
                         if isinstance(val, str):
                             props[url_key] = re.sub(r"^https?://[^/]+", public_desc, val)
                 return geojson_payload
+            print(f"Warning: RHD DESC returned HTTP {status_code} for demand layer {table_name}")
+            return {"type": "FeatureCollection", "features": []}
         except Exception as e:
             print(f"Error proxying demand layer {table_name} from RHD DESC: {e}")
             return {"type": "FeatureCollection", "features": []}
 
-    layers = await get_layers()
+    layers = load_base_layers()
     layer = next((l for l in layers if l["table"] == table_name), None)
     if layer and layer["type"].lower() == "raster":
         return {"type": "FeatureCollection", "features": []}
+
+    is_cacheable = table_name not in DYNAMIC_VECTOR_TABLES
+    if is_cacheable and table_name in STATIC_LAYER_CACHE:
+        cached_bytes, cached_etag = STATIC_LAYER_CACHE[table_name]
+        cache_headers = {"ETag": cached_etag, "Cache-Control": "public, max-age=3600"}
+        if request.headers.get("if-none-match") == cached_etag:
+            return Response(status_code=304, headers=cache_headers)
+        return Response(content=cached_bytes, media_type="application/json", headers=cache_headers)
 
     query = text(f"""
         SELECT jsonb_build_object(
@@ -594,27 +629,41 @@ async def get_layer_data(
         ) features;
     """)
 
+    geojson = None
     try:
         result = await db.execute(query)
-        geojson = result.scalar()
-        if geojson and geojson.get("features") and len(geojson.get("features")) > 0:
-            return geojson
+        db_geojson = result.scalar()
+        if db_geojson and db_geojson.get("features") and len(db_geojson.get("features")) > 0:
+            geojson = db_geojson
     except Exception as e:
         print(f"Notice: Database query for layer '{table_name}' failed ({e}). Falling back to GeoJSON file...")
 
     # Fallback: Load GeoJSON file directly from Maps directory
-    if layer and layer.get("filename"):
+    if geojson is None and layer and layer.get("filename"):
         maps_dir = os.path.join(os.path.dirname(__file__), "..", "Maps")
         geojson_path = os.path.join(maps_dir, layer["filename"])
         if os.path.exists(geojson_path) and layer["filename"].lower().endswith(".geojson"):
             try:
-                with open(geojson_path, "r", encoding="utf-8") as f:
-                    file_geojson = json.load(f)
-                    return file_geojson
+                def _read_geojson_file(p: str):
+                    with open(p, "r", encoding="utf-8") as f:
+                        return json.load(f)
+                geojson = await asyncio.to_thread(_read_geojson_file, geojson_path)
             except Exception as fe:
                 print(f"Error reading fallback GeoJSON file '{geojson_path}': {fe}")
 
-    return {"type": "FeatureCollection", "features": []}
+    if geojson is None:
+        return {"type": "FeatureCollection", "features": []}
+
+    if is_cacheable and geojson.get("features"):
+        payload_bytes = json.dumps(geojson, separators=(",", ":")).encode("utf-8")
+        etag = f'"{hashlib.md5(payload_bytes).hexdigest()}"'
+        STATIC_LAYER_CACHE[table_name] = (payload_bytes, etag)
+        cache_headers = {"ETag": etag, "Cache-Control": "public, max-age=3600"}
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers=cache_headers)
+        return Response(content=payload_bytes, media_type="application/json", headers=cache_headers)
+
+    return geojson
 
 
 async def estimate_level(db: AsyncSession, table_name: str, lat: float, lng: float, field: str):
@@ -658,7 +707,7 @@ import asyncio
 async def get_estimate(lat: float, lng: float, active_tables: str = "", db: AsyncSession = Depends(get_db)):
     active_tables_list = active_tables.split(",") if active_tables else []
     try:
-        layers = await get_layers()
+        layers = load_base_layers()
         
         # Check bounds first
         bounds_table = None
@@ -1357,6 +1406,7 @@ async def update_maps(username: str = Depends(check_admin)):
                 break
             yield line.decode("utf-8")
         await process.wait()
+        invalidate_layer_caches()
         yield f"\n[Process exited with code {process.returncode}]\n"
         
     return StreamingResponse(log_generator(), media_type="text/plain")
