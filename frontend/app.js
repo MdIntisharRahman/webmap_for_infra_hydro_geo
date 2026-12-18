@@ -43,20 +43,61 @@ map.createPane('baseTilePaneSecondary');
 map.getPane('baseTilePaneSecondary').style.zIndex = '201';
 
 // ============================================================================
-// PERFORMANCE ENGINE: PER-PANE CANVAS RENDERERS, MAP-MOVING GUARD & LAZY LOADER
+// PERFORMANCE ENGINE: SHARED VECTOR CANVAS RENDERER, MAP-MOVING GUARD & LAZY LOADER
 // ============================================================================
 
-window._paneCanvasRenderers = {};
-function getPaneCanvasRenderer(paneName) {
-    if (!window._paneCanvasRenderers[paneName]) {
-        window._paneCanvasRenderers[paneName] = L.canvas({
-            pane: paneName,
-            padding: 0.5,
-            tolerance: 5
-        });
+// Single shared Canvas pane for ALL vector layers (sits above raster panes ~400-440,
+// below markers 600 / tooltips 650 / popups 700).
+// Using one shared L.canvas() instead of per-pane canvases ensures Leaflet hit-tests
+// every active vector layer on mousemove/click (stacked <canvas> elements otherwise
+// cause the topmost canvas to swallow all pointer events for lower panes) and cuts
+// GPU framebuffer memory by ~15-20x.
+map.createPane('vectorCanvasPane');
+map.getPane('vectorCanvasPane').style.zIndex = '480';
+
+const sharedVectorCanvasRenderer = L.canvas({
+    pane: 'vectorCanvasPane',
+    padding: 0.5,
+    tolerance: 5
+});
+window.sharedVectorCanvasRenderer = sharedVectorCanvasRenderer;
+
+function getLayerGeomTier(layerInfo, data) {
+    if (layerInfo && layerInfo.tab === 'Demands') return 3;
+    const features = data && Array.isArray(data.features) ? data.features : [];
+    for (let k = 0; k < features.length; k++) {
+        const gType = features[k] && features[k].geometry && features[k].geometry.type;
+        if (!gType) continue;
+        if (gType.includes('Point')) return 2;
+        if (gType.includes('Line')) return 1;
+        if (gType.includes('Polygon')) return 0;
     }
-    return window._paneCanvasRenderers[paneName];
+    return 1;
 }
+
+function reorderVectorCanvasLayers() {
+    if (typeof loadedLayers !== 'object' || !loadedLayers) return;
+    const activeVectorLayers = [];
+    Object.values(loadedLayers).forEach((lyr) => {
+        if (!lyr || !lyr._isSharedVectorCanvas) return;
+        if (map.hasLayer(lyr)) {
+            activeVectorLayers.push(lyr);
+        }
+    });
+    // Draw/hit-test bottom-to-top: Polygons (0) -> Lines (1) -> Points (2) -> Demands (3).
+    // Within each tier, higher map_list index draws first and lower index sits on top.
+    activeVectorLayers.sort((a, b) => {
+        const tierDiff = (a._geomTier ?? 1) - (b._geomTier ?? 1);
+        if (tierDiff !== 0) return tierDiff;
+        return (b._layerOrderIndex ?? 0) - (a._layerOrderIndex ?? 0);
+    });
+    activeVectorLayers.forEach((lyr) => {
+        if (typeof lyr.bringToFront === 'function') {
+            lyr.bringToFront();
+        }
+    });
+}
+window.reorderVectorCanvasLayers = reorderVectorCanvasLayers;
 
 // Pause GPU backdrop-filter recompositing while actively panning or zooming
 let _mapMoveIdleTimer = null;
@@ -1530,7 +1571,7 @@ async function fetchAndRenderLayers() {
                 toggleSwitch.classList.add('loading');
                 try {
                     const paneName = "pane_" + i;
-                    if (!map.getPane(paneName)) {
+                    if (layerInfo.type && layerInfo.type.toLowerCase() === "raster" && !map.getPane(paneName)) {
                         map.createPane(paneName);
                         map.getPane(paneName).style.zIndex = 400 + (layers.length - i);
                     }
@@ -1864,18 +1905,16 @@ async function fetchAndRenderLayers() {
                             colorUI.innerHTML = `<div style="width: 1em; height: 1em; border-radius: 50%; background: ${singleColor}; flex-shrink:0;"></div>`;
                         }
 
-                        const paneCanvasRenderer = getPaneCanvasRenderer(paneName);
-
                         geoLayer = L.geoJSON(data, {
-                            pane: paneName,
-                            renderer: paneCanvasRenderer,
+                            pane: 'vectorCanvasPane',
+                            renderer: sharedVectorCanvasRenderer,
                             pointToLayer: (feature, latlng) => {
                                 const isDemandLayer = (layerInfo.tab === "Demands") || (feature.properties && (feature.properties.acquisition_type || feature.properties.stage));
                                 if (isDemandLayer) {
                                     const ptColor = (feature.properties && (feature.properties.color || feature.properties.f_class_color)) || color;
                                     return L.circleMarker(latlng, {
-                                        pane: paneName,
-                                        renderer: paneCanvasRenderer,
+                                        pane: 'vectorCanvasPane',
+                                        renderer: sharedVectorCanvasRenderer,
                                         radius: 8,
                                         fillColor: ptColor,
                                         color: "#ffffff",
@@ -1886,8 +1925,8 @@ async function fetchAndRenderLayers() {
                                 }
                                 return L.circleMarker(latlng, {
                                     ...getFeatureStyle(feature, color, layerInfo.transparency),
-                                    pane: paneName,
-                                    renderer: paneCanvasRenderer
+                                    pane: 'vectorCanvasPane',
+                                    renderer: sharedVectorCanvasRenderer
                                 });
                             },
                             filter: function (feature) {
@@ -1897,6 +1936,9 @@ async function fetchAndRenderLayers() {
                             },
                             style: (feature) => getFeatureStyle(feature, color, layerInfo.transparency),
                         });
+                        geoLayer._isSharedVectorCanvas = true;
+                        geoLayer._geomTier = getLayerGeomTier(layerInfo, data);
+                        geoLayer._layerOrderIndex = i;
 
                         // Single delegated listener per layer (replaces thousands of per-feature closures)
                         const resetOrPreserveHighlight = (targetLayer) => {
@@ -1920,8 +1962,7 @@ async function fetchAndRenderLayers() {
                             click: (e) => {
                                 const layer = e.layer;
                                 if (!layer || !layer.feature) return;
-                                const targetBtn = document.getElementById("target-btn");
-                                if (targetBtn && targetBtn.classList.contains("active")) return;
+                                if (typeof isCoordPickModeActive === 'function' && isCoordPickModeActive()) return;
                                 L.DomEvent.stopPropagation(e);
                                 if (window.activeFeatureLayer && window.activeFeatureLayer !== layer && window.activeFeatureLayer.resetStyleFunc) {
                                     window.activeFeatureLayer.resetStyleFunc();
@@ -1931,7 +1972,9 @@ async function fetchAndRenderLayers() {
                                 window.lockedLatLng = e.latlng;
                                 layer.resetStyleFunc = () => resetOrPreserveHighlight(layer);
                                 layer.setStyle(getHighlightStyle(layer.feature, color, layerInfo.transparency));
-                                layer.bringToFront();
+                                if (layer instanceof L.CircleMarker) {
+                                    layer.bringToFront();
+                                }
                                 populateFeatureTooltip(layer.feature, layerInfo);
                                 const tooltip = document.getElementById("tooltip");
                                 if (tooltip && e.originalEvent) {
@@ -1941,13 +1984,16 @@ async function fetchAndRenderLayers() {
                             mouseover: (e) => {
                                 const layer = e.layer;
                                 if (!layer || !layer.feature) return;
+                                if (typeof isCoordPickModeActive === 'function' && isCoordPickModeActive()) return;
                                 if (window.featureTooltipLocked || window.isOverPanel) return;
                                 if (window.tooltipHideTimeout) clearTimeout(window.tooltipHideTimeout);
                                 if (window.activeFeatureLayer && window.activeFeatureLayer !== layer && window.activeFeatureLayer.resetStyleFunc) {
                                     window.activeFeatureLayer.resetStyleFunc();
                                 }
                                 layer.setStyle(getHighlightStyle(layer.feature, color, layerInfo.transparency));
-                                layer.bringToFront();
+                                if (layer instanceof L.CircleMarker) {
+                                    layer.bringToFront();
+                                }
                                 window.activeFeatureLayer = layer;
                                 layer.resetStyleFunc = () => resetOrPreserveHighlight(layer);
                                 populateFeatureTooltip(layer.feature, layerInfo);
@@ -1955,6 +2001,7 @@ async function fetchAndRenderLayers() {
                             mouseout: (e) => {
                                 const layer = e.layer;
                                 if (!layer) return;
+                                if (typeof isCoordPickModeActive === 'function' && isCoordPickModeActive()) return;
                                 if (window.featureTooltipLocked || window.isOverPanel) return;
                                 resetOrPreserveHighlight(layer);
                                 window.tooltipHideTimeout = setTimeout(() => {
@@ -1970,6 +2017,7 @@ async function fetchAndRenderLayers() {
                                 }, 250);
                             },
                             mousemove: (e) => {
+                                if (typeof isCoordPickModeActive === 'function' && isCoordPickModeActive()) return;
                                 if (window.featureTooltipLocked || window.isOverPanel || !e.originalEvent) return;
                                 scheduleTooltipPosition(e.originalEvent.pageX, e.originalEvent.pageY);
                             },
@@ -2063,6 +2111,7 @@ async function fetchAndRenderLayers() {
                         await loadLayerData();
                         if (isVisuallyActive && geoLayer) {
                             geoLayer.addTo(map);
+                            if (geoLayer._isSharedVectorCanvas) reorderVectorCanvasLayers();
                             item.classList.add('active');
                         }
                     } else {
@@ -2085,7 +2134,10 @@ async function fetchAndRenderLayers() {
                     isVisuallyActive = !isVisuallyActive;
                     if (isVisuallyActive) {
                         item.classList.add("active");
-                        if (geoLayer) geoLayer.addTo(map);
+                        if (geoLayer) {
+                            geoLayer.addTo(map);
+                            if (geoLayer._isSharedVectorCanvas) reorderVectorCanvasLayers();
+                        }
                     } else {
                         item.classList.remove("active");
                         if (geoLayer) map.removeLayer(geoLayer);
@@ -2099,6 +2151,7 @@ async function fetchAndRenderLayers() {
                     loadLayerData().then(() => {
                         if (isVisuallyActive && geoLayer) {
                             geoLayer.addTo(map);
+                            if (geoLayer._isSharedVectorCanvas) reorderVectorCanvasLayers();
                         }
                     });
                 }
@@ -2391,6 +2444,24 @@ function parseDMS(input) {
     return { lat, lng };
 }
 
+const ESTIMATOR_DEFAULT_ZOOM = 13;
+
+function isCoordPickModeActive() {
+    const btn = document.getElementById("target-btn");
+    return Boolean(btn && btn.classList.contains("active"));
+}
+
+function navigateToEstimatorPoint(lat, lng) {
+    const targetLatLng = L.latLng(lat, lng);
+    if (map.getZoom() > ESTIMATOR_DEFAULT_ZOOM && map.getBounds().contains(targetLatLng)) {
+        // Already zoomed in closer than default and point is visible in current viewport:
+        // smoothly pan to the point while preserving the user's current zoom level.
+        map.panTo(targetLatLng, { animate: true, duration: 0.45, easeLinearity: 0.29 });
+    } else {
+        map.flyTo([lat, lng], ESTIMATOR_DEFAULT_ZOOM, { easeLinearity: 0.29 });
+    }
+}
+
 document.getElementById("coord-marker-btn").addEventListener("click", async () => {
     const rawInput = document.getElementById("coord-input").value;
     const coords = parseDMS(rawInput);
@@ -2415,7 +2486,7 @@ document.getElementById("coord-marker-btn").addEventListener("click", async () =
     });
 
     currentMarker = L.marker([lat, lng], { icon: customIcon }).addTo(map);
-    map.flyTo([lat, lng], 13, { easeLinearity: 0.29 });
+    navigateToEstimatorPoint(lat, lng);
 
     try {
         let activeTables = Array.from(document.querySelectorAll('.layer-load-cb:checked'))
@@ -2530,7 +2601,7 @@ document.getElementById("coord-zoom-btn").addEventListener("click", async () => 
     if (currentMarker) map.removeLayer(currentMarker);
 
     // currentMarker = L.marker([lat, lng], { icon: customIcon }).addTo(map);
-    map.flyTo([lat, lng], 13, { easeLinearity: 0.29});
+    navigateToEstimatorPoint(lat, lng);
 
 });
 
@@ -2542,6 +2613,19 @@ if (targetBtn) {
         if (!isActive) {
             targetBtn.classList.add("active");
             document.getElementById("map").classList.add("crosshair-cursor");
+            // Dismiss any open feature highlight/tooltip so coordinate picking is unobstructed
+            if (window.tooltipHideTimeout) clearTimeout(window.tooltipHideTimeout);
+            window.featureTooltipLocked = false;
+            if (window.activeFeatureLayer && window.activeFeatureLayer.resetStyleFunc) {
+                window.activeFeatureLayer.resetStyleFunc();
+            }
+            window.activeFeatureLayer = null;
+            const tip = document.getElementById("tooltip");
+            if (tip) {
+                tip.classList.remove("visible");
+                tip.classList.add("hidden");
+                tip.style.transform = "translate3d(-9999px, -9999px, 0)";
+            }
         } else {
             targetBtn.classList.remove("active");
             document.getElementById("map").classList.remove("crosshair-cursor");
@@ -3654,6 +3738,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 }
                 geoLayer.addLayer(l);
             });
+            if (geoLayer._isSharedVectorCanvas) reorderVectorCanvasLayers();
         }
         searchInput.value = "";
         const resetBtn = document.getElementById("search-reset-btn");
@@ -3896,6 +3981,7 @@ document.addEventListener("DOMContentLoaded", () => {
             // Restore all features on zero matches
             resetLayerSearch(activeSearchLayerName);
         } else {
+            if (geoLayer._isSharedVectorCanvas) reorderVectorCanvasLayers();
             applySearchHighlights(matchedFeatureLayers, geoLayer);
             try {
                 if (geoLayer.getBounds && geoLayer.getBounds().isValid()) {
