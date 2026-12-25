@@ -1,0 +1,28 @@
+# Secrets & local-only credential files (NEVER include in Docker build context)
+CREDENTIALS.md
+.env
+.env.*
+!.env.example
+secret*
+*.pem
+Kvi.txt
+Kyiv.txt
+Kvi-laptop-2.txt
+
+# Git, virtualenvs, caches & editor/agent files
+.git/
+.gitignore
+.venv/
+__pycache__/
+*.pyc
+.vscode/
+.idea/
+.agents/
+.claude/
+.codex/
+.impeccable/
+.codebase-memory/
+tmp/
+*.db
+audit_git_secrets.py
+Webmap.code-workspace

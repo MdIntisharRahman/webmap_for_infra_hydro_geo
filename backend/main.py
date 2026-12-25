@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import hmac
 import json
 import os
 import string
@@ -160,64 +161,8 @@ async def fetch_from_desc_async(path: str, method: str = "GET", json_body: Optio
     return await asyncio.to_thread(fetch_from_desc, path, method, json_body, timeout)
 
 def load_auth_accounts() -> Dict[str, Dict[str, Any]]:
-    """Loads authenticated accounts for Webmaster and Bridge Design Divisions 1, 2, and 3 (unified with RHD DESC)."""
-    accounts = {
-        "webmaster": {
-            "password": "webmaster_password_now",
-            "role": "WEBMASTER",
-            "bdd_division": None,
-            "full_name": "RHD Central Webmaster",
-            "designation": "Webmaster",
-        },
-        "ee_bdd1": {
-            "password": "ee_bdd1_rhd_bridge_2026",
-            "role": "BDD_1",
-            "desc_role": "BDD_EE",
-            "bdd_division": 1,
-            "full_name": "Executive Engineer, Bridge Design Division-1",
-            "designation": "Executive Engineer, Bridge Design Division-1",
-        },
-        "sde_bdd1": {
-            "password": "sde_bdd1_rhd_bridge_2026",
-            "role": "BDD_1",
-            "desc_role": "BDD_SDE",
-            "bdd_division": 1,
-            "full_name": "Sub-Divisional Engineer, Bridge Design Division-1",
-            "designation": "Sub-Divisional Engineer, Bridge Design Division-1",
-        },
-        "ee_bdd2": {
-            "password": "bdd2_rhd_bridge_2026",
-            "role": "BDD_2",
-            "desc_role": "BDD_EE",
-            "bdd_division": 2,
-            "full_name": "Executive Engineer, Bridge Design Division-2",
-            "designation": "Executive Engineer, Bridge Design Division-2",
-        },
-        "sde_bdd2": {
-            "password": "sde_bdd2_rhd_bridge_2026",
-            "role": "BDD_2",
-            "desc_role": "BDD_SDE",
-            "bdd_division": 2,
-            "full_name": "Sub-Divisional Engineer, Bridge Design Division-2",
-            "designation": "Sub-Divisional Engineer, Bridge Design Division-2",
-        },
-        "ee_bdd3": {
-            "password": "bdd3_rhd_bridge_2026",
-            "role": "BDD_3",
-            "desc_role": "BDD_EE",
-            "bdd_division": 3,
-            "full_name": "Executive Engineer, Bridge Design Division-3",
-            "designation": "Executive Engineer, Bridge Design Division-3",
-        },
-        "sde_bdd3": {
-            "password": "sde_bdd3_rhd_bridge_2026",
-            "role": "BDD_3",
-            "desc_role": "BDD_SDE",
-            "bdd_division": 3,
-            "full_name": "Sub-Divisional Engineer, Bridge Design Division-3",
-            "designation": "Sub-Divisional Engineer, Bridge Design Division-3",
-        },
-    }
+    """Loads authenticated accounts strictly from environment variables or local .env (no hardcoded passwords)."""
+    accounts: Dict[str, Dict[str, Any]] = {}
 
     env_bdd_specs = [
         ("EE_BDD1_USERNAME", "EE_BDD1_PASSWORD", "BDD_1", "BDD_EE", 1, "Executive Engineer, Bridge Design Division-1"),
@@ -228,15 +173,17 @@ def load_auth_accounts() -> Dict[str, Dict[str, Any]]:
         ("SDE_BDD3_USERNAME", "SDE_BDD3_PASSWORD", "BDD_3", "BDD_SDE", 3, "Sub-Divisional Engineer, Bridge Design Division-3"),
     ]
 
-    # Read from os.environ
-    if os.getenv("WEBMASTER_USERNAME"):
-        u = os.getenv("WEBMASTER_USERNAME")
-        p = os.getenv("WEBMASTER_PASSWORD", "")
-        accounts[u] = {"password": p, "role": "WEBMASTER", "bdd_division": None, "full_name": "RHD Central Webmaster", "designation": "Webmaster"}
+    # Read from os.environ (require non-empty username AND password)
+    wm_u = (os.getenv("WEBMASTER_USERNAME") or "").strip()
+    wm_p = (os.getenv("WEBMASTER_PASSWORD") or "").strip()
+    if wm_u and wm_p:
+        accounts[wm_u] = {"password": wm_p, "role": "WEBMASTER", "bdd_division": None, "full_name": "RHD Central Webmaster", "designation": "Webmaster"}
     for u_key, p_key, role_name, desc_role, bdd_num, desig in env_bdd_specs:
-        if os.getenv(u_key):
-            accounts[os.getenv(u_key)] = {
-                "password": os.getenv(p_key, ""),
+        u_val = (os.getenv(u_key) or "").strip()
+        p_val = (os.getenv(p_key) or "").strip()
+        if u_val and p_val:
+            accounts[u_val] = {
+                "password": p_val,
                 "role": role_name,
                 "desc_role": desc_role,
                 "bdd_division": bdd_num,
@@ -244,7 +191,7 @@ def load_auth_accounts() -> Dict[str, Dict[str, Any]]:
                 "designation": desig,
             }
 
-    # Read from .env file directly for resilience
+    # Read from .env file directly for resilience (local dev runs outside docker-compose)
     env_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".env"))
     if os.path.exists(env_path):
         try:
@@ -258,7 +205,7 @@ def load_auth_accounts() -> Dict[str, Dict[str, Any]]:
                         k, v = line.split("=", 1)
                         kv[k.strip().upper()] = v.strip().strip("'").strip('"')
 
-                if "WEBMASTER_USERNAME" in kv and "WEBMASTER_PASSWORD" in kv:
+                if kv.get("WEBMASTER_USERNAME") and kv.get("WEBMASTER_PASSWORD"):
                     accounts[kv["WEBMASTER_USERNAME"]] = {
                         "password": kv["WEBMASTER_PASSWORD"],
                         "role": "WEBMASTER",
@@ -267,7 +214,7 @@ def load_auth_accounts() -> Dict[str, Dict[str, Any]]:
                         "designation": "Webmaster",
                     }
                 for u_key, p_key, role_name, desc_role, bdd_num, desig in env_bdd_specs:
-                    if u_key in kv and p_key in kv:
+                    if kv.get(u_key) and kv.get(p_key):
                         accounts[kv[u_key]] = {
                             "password": kv[p_key],
                             "role": role_name,
@@ -300,7 +247,7 @@ def get_auth_user_from_header(auth_header: Optional[str]) -> Optional[Dict[str, 
     # 1. Check Webmap static / .env accounts first
     accounts = load_auth_accounts()
     user_info = accounts.get(username)
-    if user_info and user_info["password"] == password:
+    if user_info and user_info.get("password") and hmac.compare_digest(user_info["password"], password):
         return {"username": username, **user_info}
 
     # 2. Verify live against RHD DESC officer directory
@@ -1244,11 +1191,13 @@ def get_desc_sync_secret() -> str:
                         return line.split("=", 1)[1].strip().strip("'").strip('"')
         except Exception:
             pass
-    return "rhd-desc-webmap-borelog-sync-2026"
+    return ""
 
 def verify_desc_sync_secret(x_desc_sync_secret: Optional[str] = Header(None)):
     expected = get_desc_sync_secret()
-    if not isinstance(x_desc_sync_secret, str) or x_desc_sync_secret.strip() != expected:
+    if not expected:
+        raise HTTPException(status_code=503, detail="DESC sync secret is not configured on server")
+    if not isinstance(x_desc_sync_secret, str) or not hmac.compare_digest(x_desc_sync_secret.strip(), expected):
         raise HTTPException(status_code=401, detail="Invalid or missing DESC sync secret")
     return True
 
