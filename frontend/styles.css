@@ -1,5 +1,6 @@
 :root {
     --text-xs: 0.75rem;
+    --text-xss: 0.57rem;
     --text-sm: 0.875rem;
     --text-base: 1rem;
     --text-lg: 1.125rem;
@@ -7,7 +8,8 @@
     --text-cr: 0.47rem;
 
     --bg-base: #f1f5f9;
-    --panel-bg: #ffffff83;
+    --panel-bg: #ffffff9e;
+    --tooltip-bg: #ffffff3e;
     /* Elegant frost */
     --panel-border: #ffffffcc;
     /* Text crisp look */
@@ -756,7 +758,7 @@ body {
     opacity: 0;
     -webkit-user-select: none;
     user-select: none;
-    background: var(--panel-bg);
+    background: var(--tooltip-bg);
     /* Removed live backdrop-filter on moving hover tooltip for 60fps pointer tracking */
     border-radius: 6px;
     padding: 12px 20px;
@@ -789,23 +791,21 @@ body {
 }
 
 .rhd-ref {
-    font-family: var(--font-mono);
-    background: #f1f5f9;
+    font-family: var(--font-body-special);
     color: var(--text-main);
-    border: 1px solid #cbd5e1;
-    font-size: var(--text-xs);
+    font-size: var(--text-xss);
+    border-right: 1px solid #cbd5e1;
     font-weight: 700;
-    padding: 2px 6px;
-    border-radius: 4px;
+    padding: 3px 5px 3px 0px;
 }
 
 .layer-badge {
-    font-family: var(--font-mono);
-    font-size: var(--text-xs);
+    font-size: var(--text-xss);
+    font-family: var(--font-body-special);
     text-transform: uppercase;
     color: var(--accent-blue);
     font-weight: 600;
-    letter-spacing: 0.5px;
+    /* letter-spacing: 0.5px; */
 }
 
 #tooltip-name {
