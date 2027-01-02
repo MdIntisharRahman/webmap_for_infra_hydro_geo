@@ -55,6 +55,10 @@ map.getPane('baseTilePaneSecondary').style.zIndex = '201';
 map.createPane('vectorCanvasPane');
 map.getPane('vectorCanvasPane').style.zIndex = '480';
 
+// Dedicated pane for live user GPS pointer & accuracy ring (above vectors/markers, below tooltips/popups)
+map.createPane('userLocationPane');
+map.getPane('userLocationPane').style.zIndex = '620';
+
 const sharedVectorCanvasRenderer = L.canvas({
     pane: 'vectorCanvasPane',
     padding: 0.5,
@@ -115,6 +119,25 @@ map.on('moveend zoomend', () => {
         _mapMoveIdleTimer = null;
     }, 80);
 });
+
+// Global non-blocking status toast (used for layer load/unload & live GPS status)
+let _globalStatusToastTimer = null;
+window.showStatusToast = function (message, isError = false) {
+    let toast = document.getElementById("location-status-toast");
+    if (!toast) {
+        toast = document.createElement("div");
+        toast.id = "location-status-toast";
+        toast.className = "location-status-toast";
+        document.body.appendChild(toast);
+    }
+    toast.textContent = message;
+    toast.classList.toggle("is-error", Boolean(isError));
+    toast.classList.add("visible");
+    if (_globalStatusToastTimer) clearTimeout(_globalStatusToastTimer);
+    _globalStatusToastTimer = setTimeout(() => {
+        toast.classList.remove("visible");
+    }, isError ? 4200 : 2400);
+};
 
 // On-demand script loader (keeps ~1.13 MB of borelog/XLSX libraries off initial boot)
 window._loadedScripts = {};
@@ -1191,9 +1214,13 @@ map.on("click", (e) => {
     if (
         e.originalEvent &&
         e.originalEvent.target &&
-        e.originalEvent.target.closest("#tooltip")
+        (e.originalEvent.target.closest("#tooltip") || e.originalEvent.target.closest("#gps-tooltip"))
     ) {
         return;
+    }
+
+    if (window.userLocationManager && typeof window.userLocationManager.closeTooltip === "function") {
+        window.userLocationManager.closeTooltip();
     }
 
     if (window.featureTooltipLocked) {
@@ -1214,6 +1241,9 @@ map.on('move', () => {
         const mapRect = document.getElementById("map").getBoundingClientRect();
         const pt = map.latLngToContainerPoint(window.lockedLatLng);
         tooltip.style.transform = `translate3d(${mapRect.left + pt.x + 15}px, ${mapRect.top + pt.y + 15}px, 0)`;
+    }
+    if (window.userLocationManager && typeof window.userLocationManager.repositionTooltip === "function") {
+        window.userLocationManager.repositionTooltip();
     }
 });
 
@@ -2064,6 +2094,9 @@ async function fetchAndRenderLayers() {
 
                         if (!geoLayer) {
                             console.log("Loading basemap data...");
+                            if (typeof window.showStatusToast === 'function') {
+                                window.showStatusToast(`Loading ${layerInfo.name}…`);
+                            }
                             await loadLayerData();
                         }
 
@@ -2075,6 +2108,9 @@ async function fetchAndRenderLayers() {
                             item.classList.add('active');
                             window.activeBasemapLayer = geoLayer;
                             window.activeBasemapItem = item;
+                            if (typeof window.showStatusToast === 'function') {
+                                window.showStatusToast(`${layerInfo.name} Loaded`);
+                            }
                         }
                         isVisuallyActive = true;
                     }
@@ -2108,11 +2144,17 @@ async function fetchAndRenderLayers() {
                 loadCb.addEventListener('click', async (e) => {
                     e.stopPropagation();
                     if (loadCb.checked) {
+                        if (typeof window.showStatusToast === 'function') {
+                            window.showStatusToast(`Loading ${layerInfo.name}…`);
+                        }
                         await loadLayerData();
                         if (isVisuallyActive && geoLayer) {
                             geoLayer.addTo(map);
                             if (geoLayer._isSharedVectorCanvas) reorderVectorCanvasLayers();
                             item.classList.add('active');
+                            if (typeof window.showStatusToast === 'function') {
+                                window.showStatusToast(`${layerInfo.name} Loaded`);
+                            }
                         }
                     } else {
                         if (geoLayer) {
@@ -2126,6 +2168,9 @@ async function fetchAndRenderLayers() {
                         if (typeof clearSearchHighlights === 'function' && typeof activeSearchLayerName !== 'undefined' && activeSearchLayerName === layerInfo.name) {
                             clearSearchHighlights();
                         }
+                        if (typeof window.showStatusToast === 'function') {
+                            window.showStatusToast(`${layerInfo.name} Unloaded`);
+                        }
                     }
                 });
 
@@ -2138,11 +2183,17 @@ async function fetchAndRenderLayers() {
                             geoLayer.addTo(map);
                             if (geoLayer._isSharedVectorCanvas) reorderVectorCanvasLayers();
                         }
+                        if (typeof window.showStatusToast === 'function') {
+                            window.showStatusToast(`${layerInfo.name} Shown`);
+                        }
                     } else {
                         item.classList.remove("active");
                         if (geoLayer) map.removeLayer(geoLayer);
                         if (typeof clearSearchHighlights === 'function' && typeof activeSearchLayerName !== 'undefined' && activeSearchLayerName === layerInfo.name) {
                             clearSearchHighlights();
+                        }
+                        if (typeof window.showStatusToast === 'function') {
+                            window.showStatusToast(`${layerInfo.name} Hidden`);
                         }
                     }
                 });
@@ -2626,12 +2677,568 @@ if (targetBtn) {
                 tip.classList.add("hidden");
                 tip.style.transform = "translate3d(-9999px, -9999px, 0)";
             }
+            if (window.userLocationManager && typeof window.userLocationManager.closeTooltip === "function") {
+                window.userLocationManager.closeTooltip();
+            }
         } else {
             targetBtn.classList.remove("active");
             document.getElementById("map").classList.remove("crosshair-cursor");
         }
     });
 }
+
+// ============================================================================
+// LIVE USER LOCATION & COMPASS DIRECTION POINTER (ArrowCircle.svg + #position-btn)
+// ============================================================================
+(function initUserLocationEngine() {
+    const LOCATE_DEFAULT_ZOOM = 16;
+    const MAX_DISPLAY_ACCURACY_M = 5000;
+    const COMPASS_STALE_MS = 3500;
+    const MIN_BEARING_MOVE_M = 3.0;
+
+    let state = "off"; // 'off' | 'locating' | 'following' | 'passive'
+    let watchId = null;
+    let userMarker = null;
+    let accuracyCircle = null;
+    let lastFix = null;
+    let prevBearingFix = null;
+    let smoothedHeading = null;
+    let compassLastTs = 0;
+    let hasAbsoluteCompass = false;
+    let headingSource = "none"; // 'none' | 'compass' | 'gps'
+    let orientationAttached = false;
+    let pendingZoomOnFix = false;
+    let headingRafId = null;
+    let gpsTooltipOpen = false;
+    let toastTimer = null;
+    let locateCtrlBtn = null;
+
+    const positionBtn = document.getElementById("position-btn");
+    const gpsTooltip = document.getElementById("gps-tooltip");
+    const gpsTooltipClose = document.getElementById("gps-tooltip-close");
+    const gpsLatEl = document.getElementById("gps-val-lat");
+    const gpsLngEl = document.getElementById("gps-val-lng");
+    const gpsEstimateBtn = document.getElementById("gps-estimate-here-btn");
+    const gpsStopBtn = document.getElementById("gps-stop-btn");
+
+    function normalizeDeg(deg) {
+        return ((deg % 360) + 360) % 360;
+    }
+
+    function shortestAngleDelta(fromDeg, toDeg) {
+        return ((toDeg - fromDeg + 540) % 360) - 180;
+    }
+
+    function formatCardinal(deg) {
+        const dirs = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+        return dirs[Math.round(normalizeDeg(deg) / 45) % 8];
+    }
+
+    function getScreenOrientationAngle() {
+        if (window.screen && window.screen.orientation && typeof window.screen.orientation.angle === "number") {
+            return window.screen.orientation.angle;
+        }
+        if (typeof window.orientation === "number") {
+            return window.orientation;
+        }
+        return 0;
+    }
+
+    function computeDistanceAndBearing(lat1, lng1, lat2, lng2) {
+        const toRad = (v) => (v * Math.PI) / 180;
+        const p1 = toRad(lat1);
+        const p2 = toRad(lat2);
+        const dp = toRad(lat2 - lat1);
+        const dl = toRad(lng2 - lng1);
+
+        const a = Math.sin(dp / 2) * Math.sin(dp / 2) +
+            Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) * Math.sin(dl / 2);
+        const distM = 6371000 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+
+        const y = Math.sin(dl) * Math.cos(p2);
+        const x = Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dl);
+        const bearingDeg = normalizeDeg((Math.atan2(y, x) * 180) / Math.PI);
+        return { distM, bearingDeg };
+    }
+
+    function showLocationToast(message, isError = false) {
+        if (typeof window.showStatusToast === "function") {
+            window.showStatusToast(message, isError);
+        }
+    }
+
+    function triggerPopAnimation(el) {
+        if (!el) return;
+        el.classList.remove("pop-anim");
+        void el.offsetWidth;
+        el.classList.add("pop-anim");
+    }
+
+    function syncButtonStates() {
+        const isActive = state === "following" || state === "locating";
+        const isPassive = state === "passive";
+        const isLocating = state === "locating";
+
+        if (positionBtn) {
+            positionBtn.classList.toggle("active", isActive || isPassive);
+            positionBtn.classList.toggle("is-locating", isLocating);
+            positionBtn.title = state === "off"
+                ? "Zoom to my current location"
+                : "Stop live GPS tracking";
+        }
+        if (locateCtrlBtn) {
+            locateCtrlBtn.classList.toggle("is-following", state === "following");
+            locateCtrlBtn.classList.toggle("is-passive", isPassive);
+            locateCtrlBtn.classList.toggle("is-locating", isLocating);
+            if (state === "off") {
+                locateCtrlBtn.title = "Show my current location";
+            } else if (state === "passive") {
+                locateCtrlBtn.title = "Re-center on my location";
+            } else {
+                locateCtrlBtn.title = "Tracking active (click to stop)";
+            }
+        }
+    }
+
+    function renderHeadingTransform() {
+        headingRafId = null;
+        if (!userMarker || document.hidden || smoothedHeading === null) return;
+        const markerEl = userMarker.getElement ? userMarker.getElement() : null;
+        if (!markerEl) return;
+        const rotator = markerEl.querySelector(".user-loc-pointer-rotator");
+        if (rotator) {
+            rotator.style.transform = `rotate(${smoothedHeading.toFixed(1)}deg)`;
+        }
+    }
+
+    function applyHeading(rawDeg, source) {
+        if (typeof rawDeg !== "number" || isNaN(rawDeg) || !isFinite(rawDeg)) return;
+        const normalized = normalizeDeg(rawDeg);
+        if (smoothedHeading === null) {
+            smoothedHeading = normalized;
+        } else {
+            const delta = shortestAngleDelta(smoothedHeading, normalized);
+            smoothedHeading = normalizeDeg(smoothedHeading + delta * 0.28);
+        }
+        headingSource = source;
+        if (!headingRafId) {
+            headingRafId = requestAnimationFrame(renderHeadingTransform);
+        }
+        if (gpsTooltipOpen) {
+            updateTooltipContent();
+        }
+    }
+
+    function handleDeviceOrientation(event) {
+        if (state === "off") return;
+        let deg = null;
+
+        // 1. iOS Safari true-North compass heading
+        if (typeof event.webkitCompassHeading === "number" && !isNaN(event.webkitCompassHeading)) {
+            deg = event.webkitCompassHeading;
+            hasAbsoluteCompass = true;
+        } else if (typeof event.alpha === "number" && !isNaN(event.alpha)) {
+            const isAbs = event.type === "deviceorientationabsolute" || event.absolute === true;
+            if (isAbs) {
+                hasAbsoluteCompass = true;
+                deg = normalizeDeg(360 - event.alpha + getScreenOrientationAngle());
+            } else if (!hasAbsoluteCompass) {
+                // Fallback when absolute orientation event isn't supported
+                deg = normalizeDeg(360 - event.alpha + getScreenOrientationAngle());
+            }
+        }
+
+        if (deg !== null) {
+            compassLastTs = Date.now();
+            applyHeading(deg, "compass");
+        }
+    }
+
+    function attachOrientationListeners() {
+        if (orientationAttached) return;
+        orientationAttached = true;
+        window.addEventListener("deviceorientationabsolute", handleDeviceOrientation, true);
+        window.addEventListener("deviceorientation", handleDeviceOrientation, true);
+    }
+
+    function detachOrientationListeners() {
+        if (!orientationAttached) return;
+        orientationAttached = false;
+        window.removeEventListener("deviceorientationabsolute", handleDeviceOrientation, true);
+        window.removeEventListener("deviceorientation", handleDeviceOrientation, true);
+    }
+
+    function requestCompassPermissionFromGesture() {
+        try {
+            if (
+                typeof DeviceOrientationEvent !== "undefined" &&
+                typeof DeviceOrientationEvent.requestPermission === "function"
+            ) {
+                DeviceOrientationEvent.requestPermission()
+                    .then((resp) => {
+                        if (resp === "granted" && state !== "off") {
+                            attachOrientationListeners();
+                        }
+                    })
+                    .catch(() => {
+                        // Continue with GPS-only location if user declines motion permission
+                    });
+            } else {
+                attachOrientationListeners();
+            }
+        } catch (e) {
+            attachOrientationListeners();
+        }
+    }
+
+    function ensureMarker(lat, lng) {
+        if (!userMarker) {
+            const pointerIcon = L.divIcon({
+                className: "user-loc-div-icon",
+                html: `<div class="user-loc-marker-wrap" title="Click for GPS readout &amp; Estimate Here">
+                    <div class="user-loc-pulse"></div>
+                    <div class="user-loc-pointer-rotator">
+                        <img src="resources/images/ArrowCircle.svg" class="user-loc-arrow-img" alt="Current location pointer" draggable="false" />
+                    </div>
+                </div>`,
+                iconSize: [44, 44],
+                iconAnchor: [22, 22]
+            });
+
+            userMarker = L.marker([lat, lng], {
+                icon: pointerIcon,
+                pane: "userLocationPane",
+                zIndexOffset: 1000
+            }).addTo(map);
+
+            userMarker.on("click", (e) => {
+                if (typeof isCoordPickModeActive === "function" && isCoordPickModeActive()) return;
+                L.DomEvent.stopPropagation(e);
+                if (gpsTooltipOpen) {
+                    closeTooltip();
+                } else {
+                    openTooltip();
+                }
+            });
+
+            if (smoothedHeading !== null) {
+                requestAnimationFrame(renderHeadingTransform);
+            }
+        } else {
+            userMarker.setLatLng([lat, lng]);
+        }
+    }
+
+    function updateAccuracyCircle(lat, lng, accuracy) {
+        if (typeof accuracy === "number" && isFinite(accuracy) && accuracy > 0 && accuracy <= MAX_DISPLAY_ACCURACY_M) {
+            if (!accuracyCircle) {
+                accuracyCircle = L.circle([lat, lng], {
+                    radius: accuracy,
+                    pane: "userLocationPane",
+                    interactive: false,
+                    className: "user-loc-accuracy-circle",
+                    color: "#025ec7",
+                    weight: 1,
+                    opacity: 0.45,
+                    fillColor: "#81d2f8",
+                    fillOpacity: 0.16
+                }).addTo(map);
+                accuracyCircle.bringToBack();
+            } else {
+                accuracyCircle.setLatLng([lat, lng]);
+                accuracyCircle.setRadius(accuracy);
+            }
+        } else if (accuracyCircle) {
+            map.removeLayer(accuracyCircle);
+            accuracyCircle = null;
+        }
+    }
+
+    function updateTooltipContent() {
+        if (!lastFix) return;
+        if (gpsLatEl) gpsLatEl.textContent = `${lastFix.lat.toFixed(6)}°`;
+        if (gpsLngEl) gpsLngEl.textContent = `${lastFix.lng.toFixed(6)}°`;
+    }
+
+    function repositionTooltip() {
+        if (!gpsTooltipOpen || !gpsTooltip || !lastFix) return;
+        const mapEl = document.getElementById("map");
+        if (!mapEl) return;
+        const mapRect = mapEl.getBoundingClientRect();
+        const pt = map.latLngToContainerPoint([lastFix.lat, lastFix.lng]);
+
+        const tipW = gpsTooltip.offsetWidth || 235;
+        const tipH = gpsTooltip.offsetHeight || 190;
+        const margin = 12;
+
+        // Place neatly above the pointer, or below if near top edge
+        let x = mapRect.left + pt.x - tipW / 2;
+        let y = mapRect.top + pt.y - tipH - 30;
+        if (y < margin) {
+            y = mapRect.top + pt.y + 30;
+        }
+
+        x = Math.max(margin, Math.min(x, window.innerWidth - tipW - margin));
+        y = Math.max(margin, Math.min(y, window.innerHeight - tipH - margin));
+        gpsTooltip.style.transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`;
+    }
+
+    function openTooltip() {
+        if (!gpsTooltip || !lastFix) return;
+        // Close any open feature tooltip so only one modal-like tooltip is visible
+        if (window.featureTooltipLocked) {
+            window.featureTooltipLocked = false;
+            if (window.activeFeatureLayer && window.activeFeatureLayer.resetStyleFunc) {
+                window.activeFeatureLayer.resetStyleFunc();
+            }
+            window.activeFeatureLayer = null;
+        }
+        const featureTip = document.getElementById("tooltip");
+        if (featureTip) {
+            featureTip.classList.remove("visible");
+            featureTip.classList.add("hidden");
+            featureTip.style.transform = "translate3d(-9999px, -9999px, 0)";
+        }
+
+        gpsTooltipOpen = true;
+        updateTooltipContent();
+        gpsTooltip.classList.remove("hidden");
+        gpsTooltip.classList.add("visible");
+        requestAnimationFrame(repositionTooltip);
+    }
+
+    function closeTooltip() {
+        gpsTooltipOpen = false;
+        if (!gpsTooltip) return;
+        gpsTooltip.classList.remove("visible");
+        gpsTooltip.classList.add("hidden");
+        gpsTooltip.style.transform = "translate3d(-9999px, -9999px, 0)";
+    }
+
+    function handlePositionSuccess(pos) {
+        if (state === "off") return;
+        const lat = pos.coords.latitude;
+        const lng = pos.coords.longitude;
+        const accuracy = pos.coords.accuracy;
+        const speed = pos.coords.speed;
+        const gpsHeading = pos.coords.heading;
+
+        lastFix = { lat, lng, accuracy, speed, heading: gpsHeading, timestamp: pos.timestamp || Date.now() };
+        ensureMarker(lat, lng);
+        updateAccuracyCircle(lat, lng, accuracy);
+
+        // Fallback heading from GPS movement if magnetometer hasn't updated recently
+        const compassIsFresh = (Date.now() - compassLastTs) < COMPASS_STALE_MS;
+        if (!compassIsFresh) {
+            if (typeof gpsHeading === "number" && !isNaN(gpsHeading) && (typeof speed !== "number" || speed >= 0.5)) {
+                applyHeading(gpsHeading, "gps");
+            } else if (prevBearingFix) {
+                const { distM, bearingDeg } = computeDistanceAndBearing(prevBearingFix.lat, prevBearingFix.lng, lat, lng);
+                if (distM >= MIN_BEARING_MOVE_M) {
+                    applyHeading(bearingDeg, "gps");
+                    prevBearingFix = { lat, lng };
+                }
+            }
+        }
+        if (!prevBearingFix) {
+            prevBearingFix = { lat, lng };
+        }
+
+        if (pendingZoomOnFix || state === "locating") {
+            pendingZoomOnFix = false;
+            state = "following";
+            const targetZoom = Math.max(map.getZoom(), LOCATE_DEFAULT_ZOOM);
+            map.flyTo([lat, lng], targetZoom, { duration: 0.9, easeLinearity: 0.29 });
+        } else if (state === "following") {
+            map.panTo([lat, lng], { animate: true, duration: 0.4 });
+        }
+
+        syncButtonStates();
+        if (gpsTooltipOpen) {
+            updateTooltipContent();
+            repositionTooltip();
+        }
+    }
+
+    function handlePositionError(err) {
+        let msg = "Unable to retrieve your current location.";
+        if (err && err.code === 1) {
+            msg = "Location permission denied. Allow location access in your browser settings.";
+            stop(false);
+        } else if (err && err.code === 2) {
+            msg = "Location unavailable. Check that GPS / location services are enabled.";
+        } else if (err && err.code === 3) {
+            msg = "Location request timed out. Retrying…";
+        }
+        showLocationToast(msg, true);
+        if (state === "locating" && err && err.code !== 3) {
+            stop(false);
+        }
+    }
+
+    function startTracking(shouldZoom = true) {
+        if (!navigator.geolocation) {
+            showLocationToast("Geolocation is not supported by this browser.", true);
+            return;
+        }
+        if (!window.isSecureContext && window.location.hostname !== "localhost" && window.location.hostname !== "127.0.0.1") {
+            showLocationToast("Live location requires an HTTPS connection.", true);
+            return;
+        }
+
+        requestCompassPermissionFromGesture();
+
+        if (watchId !== null) {
+            state = "following";
+            syncButtonStates();
+            if (lastFix && shouldZoom) {
+                const targetZoom = Math.max(map.getZoom(), LOCATE_DEFAULT_ZOOM);
+                map.flyTo([lastFix.lat, lastFix.lng], targetZoom, { duration: 0.8, easeLinearity: 0.29 });
+            } else {
+                pendingZoomOnFix = shouldZoom;
+            }
+            return;
+        }
+
+        state = "locating";
+        pendingZoomOnFix = shouldZoom;
+        syncButtonStates();
+        showLocationToast("Locating your position…", false);
+
+        watchId = navigator.geolocation.watchPosition(
+            handlePositionSuccess,
+            handlePositionError,
+            { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
+        );
+    }
+
+    function stop(notify = false) {
+        if (watchId !== null && navigator.geolocation) {
+            navigator.geolocation.clearWatch(watchId);
+            watchId = null;
+        }
+        detachOrientationListeners();
+        if (headingRafId) {
+            cancelAnimationFrame(headingRafId);
+            headingRafId = null;
+        }
+        closeTooltip();
+        if (userMarker) {
+            map.removeLayer(userMarker);
+            userMarker = null;
+        }
+        if (accuracyCircle) {
+            map.removeLayer(accuracyCircle);
+            accuracyCircle = null;
+        }
+        state = "off";
+        lastFix = null;
+        prevBearingFix = null;
+        smoothedHeading = null;
+        compassLastTs = 0;
+        hasAbsoluteCompass = false;
+        headingSource = "none";
+        pendingZoomOnFix = false;
+        syncButtonStates();
+        if (notify) {
+            showLocationToast("Live location tracking stopped.", false);
+        }
+    }
+
+    function locateAndZoom() {
+        startTracking(true);
+    }
+
+    // If user drags map manually while following, drop cleanly into passive mode
+    map.on("dragstart", () => {
+        if (state === "following") {
+            state = "passive";
+            syncButtonStates();
+        }
+    });
+
+    // Wire #position-btn beside #target-btn (pop animation; click toggles GPS on/zoom <-> off)
+    if (positionBtn) {
+        positionBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            triggerPopAnimation(positionBtn);
+            if (state === "off") {
+                locateAndZoom();
+            } else {
+                stop(true);
+            }
+        });
+    }
+
+    // Wire GPS readout tooltip controls
+    if (gpsTooltipClose) {
+        gpsTooltipClose.addEventListener("click", (e) => {
+            e.stopPropagation();
+            closeTooltip();
+        });
+    }
+    if (gpsEstimateBtn) {
+        gpsEstimateBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            if (!lastFix) return;
+            const coordInput = document.getElementById("coord-input");
+            const markerBtn = document.getElementById("coord-marker-btn");
+            if (coordInput) {
+                coordInput.value = `${lastFix.lat.toFixed(6)}, ${lastFix.lng.toFixed(6)}`;
+            }
+            closeTooltip();
+            if (markerBtn) markerBtn.click();
+        });
+    }
+    if (gpsStopBtn) {
+        gpsStopBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            stop(true);
+        });
+    }
+
+    // Floating Leaflet Locate Control above the bottom-right Zoom stack (accessible when panel is collapsed)
+    const UserLocateControl = L.Control.extend({
+        options: { position: "bottomright" },
+        onAdd: function () {
+            const container = L.DomUtil.create("div", "leaflet-bar leaflet-control leaflet-control-locate");
+            const btn = L.DomUtil.create("a", "leaflet-locate-btn", container);
+            btn.href = "#";
+            btn.role = "button";
+            btn.title = "Show my current location";
+            btn.setAttribute("aria-label", "Show my current location");
+            btn.innerHTML = `<img src="resources/images/location-man.svg" alt="Locate me" width="18" height="18" draggable="false" />`;
+            locateCtrlBtn = btn;
+
+            L.DomEvent.disableClickPropagation(container);
+            L.DomEvent.on(btn, "click", (ev) => {
+                L.DomEvent.preventDefault(ev);
+                triggerPopAnimation(btn);
+                if (state === "off" || state === "passive") {
+                    locateAndZoom();
+                } else {
+                    stop(true);
+                }
+            });
+            return container;
+        }
+    });
+    const locateControl = new UserLocateControl().addTo(map);
+    // Position the locate button cleanly above the zoom control so mobile bottom-sheet clearance stays intact
+    const locateContainer = locateControl.getContainer();
+    if (locateContainer && locateContainer.parentNode) {
+        locateContainer.parentNode.insertBefore(locateContainer, locateContainer.parentNode.firstChild);
+    }
+
+    window.userLocationManager = {
+        locateAndZoom,
+        stop,
+        openTooltip,
+        closeTooltip,
+        repositionTooltip,
+        getState: () => ({ state, lastFix, smoothedHeading, headingSource })
+    };
+})();
 
 // Hover scrolling for tabs
 let tabScrollInterval;

@@ -14,7 +14,7 @@
     <!-- <link rel="icon" type="image/png" href="resources/images/favicon.png"> -->
     <link rel="stylesheet" href="resources/leaflet.css" />
     <link rel="stylesheet" href="resources/fonts.css" />
-    <link rel="stylesheet" href="styles.css?v=95">
+    <link rel="stylesheet" href="styles.css?v=96">
 </head>
 
 <body>
@@ -104,6 +104,9 @@
                         <input type="text" id="coord-input" placeholder="e.g. 23.66, 91.06 or 23 45 33, 91 07 45">
                         <button id="target-btn" title="Pick coordinate from map" aria-label="Pick coordinate from map">
                             <img src="resources/images/target-aim.svg" width="22" height="22" alt="Target icon">
+                        </button>
+                        <button id="position-btn" title="Zoom to my current location" aria-label="Zoom to my current location">
+                            <img src="resources/images/location-man.svg" width="19" height="19" alt="My location">
                         </button>
                     </div>
                     <div class="coord-action-btns">
@@ -202,10 +205,34 @@
         </div>
     </div>
 
+    <!-- Live GPS Readout Modal-like Tooltip -->
+    <div id="gps-tooltip" class="tooltip gps-tooltip hidden" role="dialog" aria-label="Position">
+        <div class="tooltip-header gps-tooltip-header">
+            <span class="gps-tooltip-title">Position</span>
+            <img id="gps-tooltip-close" class="gps-tooltip-close est-close-btn" src="resources/images/cross-nrm.svg" alt="Close" title="Close" style="cursor: pointer; height: 1.07em;" onmouseover="this.src='resources/images/cross-cls.svg';" onmouseout="this.src='resources/images/cross-nrm.svg';">
+        </div>
+        <div class="tooltip-body">
+            <div class="tooltip-details gps-tooltip-details">
+                <div class="detail-row">
+                    <span class="detail-key">Latitude</span>
+                    <span class="detail-val" id="gps-val-lat">—</span>
+                </div>
+                <div class="detail-row">
+                    <span class="detail-key">Longitude</span>
+                    <span class="detail-val" id="gps-val-lng">—</span>
+                </div>
+            </div>
+            <div class="gps-tooltip-actions">
+                <button type="button" id="gps-estimate-here-btn" class="gps-transparent-btn">Estimate Here</button>
+                <button type="button" id="gps-stop-btn" class="gps-transparent-btn gps-stop-btn" title="Stop live GPS tracking">Stop GPS</button>
+            </div>
+        </div>
+    </div>
+
     <script src="resources/leaflet.js"></script>
     <script src="resources/marked.min.js"></script>
     <script src="resources/pastel_generator.js"></script>
-    <script src="app.js?v=101"></script>
+    <script src="app.js?v=102"></script>
     <!-- BorelogVisualizer, ExcelJS, and MultiTab_XLSX_Export_Engine are lazy-loaded on demand in app.js -->
 </body>
 
